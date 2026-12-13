@@ -19,6 +19,12 @@ typedef DuetResult = ({bool ran, int sent, String line});
 /// of the upload, and when. See `DuetUploader._digestOf`.
 typedef _Posted = ({String digest, DateTime at});
 
+/// How the connector answered a request: [problem] null where it took it,
+/// else what went wrong, in a sentence; [answered] false where no answer
+/// came, so an upload may still be on its way to it; [gaveWay] where it gave
+/// an upload way to a clear that came while it had it, keeping none of it.
+typedef _Answer = ({String? problem, bool answered, bool gaveWay});
+
 /// MyEmail's half of the connector for Claude (C:/dev/myemail-duet): the
 /// newest Inbox messages of the accounts ticked in Settings, Claude (Duet),
 /// sent as text after a mail check, with no attachments. With each keep
@@ -139,14 +145,17 @@ class DuetUploader {
       };
       for (final id in sentIds.keys) {
         if (onIt.contains(id)) continue;
-        final problem = await _post(client, settings, key, {
+        // Nothing of it counted sent from here on, kept so if the pass is
+        // stopped after the clear: ticked again, its mail was never sent.
+        stamps[id] = await _uncount(id);
+        final answer = await _post(client, settings, key, {
           'account': {'key': id},
           'clear': true,
         });
-        if (problem == null) {
-          cleared.add(id);
-        } else {
+        if (answer.problem case final problem?) {
           problems.add(problem);
+        } else {
+          cleared.add(id);
         }
       }
       for (final account in accounts) {
@@ -202,30 +211,35 @@ class DuetUploader {
         // connector keeps an upload before it answers, so one answered
         // otherwise, or not at all, or a pass stopped on its way, may have
         // left it there, and only an account on the record is cleared.
-        await _noteSent(account.id);
+        final mine = await _noteGoing(account.id);
         sentTo.add(account.id);
-        final problem = await _post(client, settings, key, {
+        final answer = await _post(client, settings, key, {
           'account': about,
           'messages': messages,
           'keep': ?keep,
         });
-        if (problem != null) {
-          problems.add(problem);
-          // Kept before the answer was lost, or not at all: not known, so
-          // not assumed. A digest no upload has, so it never stands for
-          // one, and another pass sees that this one sent it.
+        if (answer.problem != null || answer.gaveWay) {
+          if (answer.problem case final problem?) problems.add(problem);
+          // Kept before the answer was lost, or not at all, or given way
+          // to a clear: not known, so not assumed. A digest no upload has,
+          // so it never stands for one, and another pass sees that this
+          // one sent it.
           changed[account.id] = (digest: '', at: now);
           // On the record again all the same: a pass that cleared it
           // meanwhile may have taken it off before this reached the
           // connector.
-          await _noteSent(account.id);
+          await _noteAnswered(account.id, mine, answered: answer.answered);
           continue;
         }
         changed[account.id] = (digest: digest, at: now);
         sent += messages.length;
         // Kept at once, not only at the end: a pass stopped after this would
         // send the same mail again.
-        await _noteSent(account.id, [for (final m in messages) '${m['id']}']);
+        await _noteAnswered(
+          account.id,
+          mine,
+          ids: [for (final m in messages) '${m['id']}'],
+        );
       }
     } catch (e) {
       problems.add('$e');
@@ -341,27 +355,81 @@ class DuetUploader {
     }));
   }
 
-  /// [id] on the record of what is on the connector, with [ids] among those
-  /// sent to it, put with the record as the device has it now: the worker
+  /// As an upload of [id] goes: the account on the record of what is on the
+  /// connector, put with the record as the device has it now (the worker
   /// and the app each keep it, and one written whole from what was read at
-  /// the start of a pass would take out what the other wrote meanwhile.
-  ///
-  /// Called as each upload goes and once it is answered, it gives the
-  /// account a new upload stamp first, for [_keepSent]. One taken off the
-  /// record meanwhile goes back on with nothing counted sent: a clear may
-  /// have taken what was.
-  Future<void> _noteSent(String id, [List<String> ids = const []]) async {
+  /// the start of a pass would take out what the other wrote meanwhile),
+  /// and a new upload stamp for it, pending until the upload is answered:
+  /// see [_keepSent]. The stamp, for [_noteAnswered].
+  Future<String> _noteGoing(String id) async {
+    final mine = _stamp(_clock(), pending: true);
     final stamps = await _readStamps();
-    stamps[id] = '${DateTime.now().microsecondsSinceEpoch}.'
-        '${_random.nextInt(0xFFFFFFFF)}';
+    stamps[id] = mine;
+    await ui.writeString(UiStateKeys.duetUploads, jsonEncode(stamps));
+    final kept = await _readSent();
+    if (!kept.containsKey(id)) {
+      kept[id] = [];
+      await ui.writeString(UiStateKeys.duetSent, jsonEncode(kept));
+    }
+    return mine;
+  }
+
+  /// Once the upload of [id] that [_noteGoing] stamped [mine] is answered,
+  /// or no answer came ([answered] false): [ids] counted sent, and a new
+  /// stamp, which a pass that cleared the account meanwhile sees.
+  ///
+  /// [ids] count only if the stamp is still [mine]. A clear that came since
+  /// this upload went may have taken them: the pass that sent it renews the
+  /// stamp before the clear goes ([_uncount]) and as it ends ([_keepSent]).
+  /// One taken off the record meanwhile goes back on, with nothing counted.
+  /// With no answer the upload may yet reach the connector, so its stamp
+  /// stays pending; answered, it is pending no more, unless another upload
+  /// of the account is on its way.
+  Future<void> _noteAnswered(
+    String id,
+    String mine, {
+    List<String> ids = const [],
+    bool answered = true,
+  }) async {
+    final stamps = await _readStamps();
+    final latest = stamps[id];
+    final counted = latest == mine ? ids : const <String>[];
+    final another = latest != null &&
+        _pending(latest) &&
+        _uploadOf(latest) != _uploadOf(mine);
+    final now = _clock();
+    stamps[id] = !answered
+        ? _renewed(mine, now)
+        : another
+            ? _renewed(latest, now)
+            : _stamp(now, pending: false);
     await ui.writeString(UiStateKeys.duetUploads, jsonEncode(stamps));
     final kept = await _readSent();
     final was = kept[id];
-    kept[id] = was == null ? [] : {...ids, ...was}.take(remembered).toList();
+    // Kept as it is where nothing would change: a write each time the
+    // device's store is written to.
+    if (was != null && counted.every(was.contains)) return;
+    kept[id] =
+        was == null ? [] : {...counted, ...was}.take(remembered).toList();
     await ui.writeString(UiStateKeys.duetSent, jsonEncode(kept));
   }
 
-  static final _random = Random();
+  /// Before [id] is cleared: nothing of it counted sent, and the account on
+  /// the record until the pass ends ([_keepSent]); its stamp renewed, so an
+  /// upload answered after this counts nothing. The stamp, as this pass
+  /// leaves it.
+  Future<String> _uncount(String id) async {
+    final stamps = await _readStamps();
+    final stamp = _renewed(stamps[id], _clock());
+    stamps[id] = stamp;
+    await ui.writeString(UiStateKeys.duetUploads, jsonEncode(stamps));
+    final kept = await _readSent();
+    if (kept[id]?.isEmpty != true) {
+      kept[id] = [];
+      await ui.writeString(UiStateKeys.duetSent, jsonEncode(kept));
+    }
+    return stamp;
+  }
 
   /// The record of what is on the connector as this pass leaves it, put
   /// with the record as the device has it now. The app and the worker pass
@@ -372,33 +440,111 @@ class DuetUploader {
   ///
   /// So each account this pass sent to ([sentTo]) stays on it, whatever the
   /// answer, and one it [cleared] comes off only if its upload stamp is as
-  /// this pass found it in [stamps]: no pass has sent to it since. Each
-  /// upload renews the stamp as it goes and once it is answered (see
-  /// [_noteSent]), so one that reached the connector after the clear has
-  /// renewed it by the time it is answered; one answered later still puts
-  /// the account back itself. The ids sent would not do: an upload with no
-  /// new mail leaves them as they were. One kept is kept with nothing
-  /// counted sent, since the clear took what was sent before it.
+  /// this pass left it in [stamps], and not of an upload that may still be
+  /// on its way. Each upload renews the stamp as it goes, pending, and once
+  /// it is answered (see [_noteGoing]), so one that reached the connector
+  /// after the clear has changed it, or is pending: a pass stopped before
+  /// the answer came leaves it pending, and the account on the record until
+  /// no upload of it can still arrive ([inFlight]). The ids sent would not
+  /// do: an upload with no new mail leaves them as they were.
+  ///
+  /// One kept is kept with nothing counted sent, since the clear took what
+  /// was sent before it, and its stamp renewed, so an upload answered after
+  /// this counts nothing. One that comes off loses its stamp too.
   Future<Map<String, List<String>>> _keepSent(
     Map<String, String> stamps,
     Set<String> cleared,
     Set<String> sentTo,
   ) async {
     if (cleared.isEmpty && sentTo.isEmpty) return _readSent();
+    final now = _clock();
     final latest = await _readStamps();
+    final off = {
+      for (final id in cleared)
+        if (latest[id] == stamps[id] && !_onItsWay(latest[id], now)) id,
+    };
+    if (cleared.isNotEmpty) {
+      for (final id in cleared) {
+        if (off.contains(id)) {
+          latest.remove(id);
+        } else {
+          latest[id] = _renewed(latest[id], now);
+        }
+      }
+      await ui.writeString(UiStateKeys.duetUploads, jsonEncode(latest));
+    }
     final kept = await _readSent();
+    var changes = false;
     for (final id in sentTo) {
-      kept.putIfAbsent(id, () => []);
+      if (kept.containsKey(id)) continue;
+      kept[id] = [];
+      changes = true;
     }
     for (final id in cleared) {
-      if (latest[id] == stamps[id]) {
-        kept.remove(id);
-      } else {
+      if (off.contains(id)) {
+        if (kept.remove(id) != null) changes = true;
+      } else if (kept[id]?.isEmpty != true) {
         kept[id] = [];
+        changes = true;
       }
     }
-    await ui.writeString(UiStateKeys.duetSent, jsonEncode(kept));
+    if (changes) {
+      await ui.writeString(UiStateKeys.duetSent, jsonEncode(kept));
+    }
     return kept;
+  }
+
+  /// How long an upload may still reach the connector after it went: the
+  /// minute this side waits for an answer, and the connector's own limit
+  /// (Vercel's, five minutes at most), with room to spare.
+  static const inFlight = Duration(minutes: 10);
+
+  static final _random = Random();
+
+  static String _token() => _random.nextInt(0xFFFFFFFF).toRadixString(36);
+
+  /// A new upload stamp: when its upload went, which upload, a part new at
+  /// each renewal, and `.p` while the upload is pending, not yet answered.
+  static String _stamp(
+    DateTime went, {
+    required bool pending,
+    String? upload,
+  }) =>
+      '${upload ?? '${went.microsecondsSinceEpoch}.${_token()}'}.${_token()}'
+      '${pending ? '.p' : ''}';
+
+  /// [stamp] renewed: as new, but for the same upload, gone at the same
+  /// time and as pending; a new one as of [now] where there was none.
+  static String _renewed(String? stamp, DateTime now) {
+    final upload = _uploadOf(stamp);
+    final went = _wentAt(stamp);
+    return upload == null || went == null
+        ? _stamp(now, pending: false)
+        : _stamp(went, pending: _pending(stamp), upload: upload);
+  }
+
+  /// Which upload [stamp] is of: its time and first token.
+  static String? _uploadOf(String? stamp) {
+    final parts = stamp?.split('.') ?? const <String>[];
+    return parts.length < 3 ? null : '${parts[0]}.${parts[1]}';
+  }
+
+  static DateTime? _wentAt(String? stamp) {
+    final us = int.tryParse(stamp?.split('.').first ?? '');
+    return us == null ? null : DateTime.fromMicrosecondsSinceEpoch(us);
+  }
+
+  static bool _pending(String? stamp) => stamp?.endsWith('.p') ?? false;
+
+  /// Whether [stamp]'s upload may still reach the connector [now]: not
+  /// answered, and gone less than [inFlight] ago. One from a time ahead of
+  /// now (the clock put back) is not.
+  static bool _onItsWay(String? stamp, DateTime now) {
+    final went = _wentAt(stamp);
+    return _pending(stamp) &&
+        went != null &&
+        !now.isBefore(went) &&
+        now.difference(went) < inFlight;
   }
 
   /// Each account's upload stamp, as the device has it: see [_keepSent].
@@ -459,8 +605,8 @@ class DuetUploader {
         'text': text.length > textChars ? text.substring(0, textChars) : text,
       };
 
-  /// Null where the connector took it, else what went wrong, in a sentence.
-  Future<String?> _post(
+  /// How the connector answered: see [_Answer].
+  Future<_Answer> _post(
     http.Client client,
     DuetSettings settings,
     String key,
@@ -478,13 +624,33 @@ class DuetUploader {
             body: jsonEncode(body),
           )
           .timeout(const Duration(seconds: 60));
-      return switch (response.statusCode) {
+      final problem = switch (response.statusCode) {
         200 => null,
         401 => 'The connector does not take this upload key.',
         _ => 'The connector refused it (HTTP ${response.statusCode}).',
       };
+      return (
+        problem: problem,
+        answered: true,
+        gaveWay: problem == null && _gaveWay(response.body),
+      );
     } catch (e) {
-      return 'Could not reach the connector.';
+      return (
+        problem: 'Could not reach the connector.',
+        answered: false,
+        gaveWay: false,
+      );
+    }
+  }
+
+  /// Whether [body], the connector's answer to an upload, says it gave way
+  /// to a clear that came while it had the upload: it kept none of it.
+  static bool _gaveWay(String body) {
+    try {
+      final j = jsonDecode(body);
+      return j is Map && j['clearedMeanwhile'] == true;
+    } catch (_) {
+      return false;
     }
   }
 }

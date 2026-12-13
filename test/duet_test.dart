@@ -42,15 +42,48 @@ class _HeldSecrets extends MemoryCredentialStore {
 }
 
 /// A pass stopped on its way at the upload of [account] (its clear, where
-/// [clear]), before the connector keeps it: [reached] once it is sent, kept
-/// once [go] completes.
+/// [clear]): [reached] once it is sent, kept by the connector once [go]
+/// completes, and [kept] then.
+///
+/// Where [begun], the connector has begun it before it waits, so a clear
+/// that comes meanwhile makes it give the upload way. Where [held], its
+/// answer waits for [answer]. Where [lost], no answer comes in time: the
+/// pass is told so at once, and the connector keeps it later all the same.
 class _Stop {
-  _Stop(this.account, {this.clear = false});
+  _Stop(
+    this.account, {
+    this.clear = false,
+    this.begun = false,
+    this.held = false,
+    this.lost = false,
+  });
 
   final String account;
   final bool clear;
+  final bool begun;
+  final bool held;
+  final bool lost;
   final reached = Completer<void>();
   final go = Completer<void>();
+  final kept = Completer<void>();
+  final answer = Completer<void>();
+
+  /// Let go, and answered: for a test's end.
+  void letGo() {
+    if (!go.isCompleted) go.complete();
+    if (!answer.isCompleted) answer.complete();
+  }
+}
+
+/// The device's store, counting what is written to it, by key.
+class _Counting extends MemoryUiStateStore {
+  final writes = <String, int>{};
+
+  @override
+  Future<void> writeString(String key, String? value) {
+    writes.update(key, (n) => n + 1, ifAbsent: () => 1);
+    return super.writeString(key, value);
+  }
 }
 
 /// MyEmail's half of the connector for Claude (#2): what it sends to the
@@ -80,6 +113,10 @@ void main() {
     /// The accounts on the connector, as the requests it kept left them.
     late Set<String> onConnector;
 
+    /// Each account's generation on the connector, new at each clear: an
+    /// upload begun in another gives way, as the connector's does.
+    late Map<String, int> generations;
+
     DuetUploader uploader([UiStateStore? over]) => DuetUploader(
           engine: engine,
           ui: over ?? ui,
@@ -94,11 +131,11 @@ void main() {
     /// An uploader through [store] whose connector keeps each request in
     /// [onConnector], then answers it as [answer] says, or with a 200: it
     /// keeps an upload before it answers, so one answered otherwise, or not
-    /// at all, may be on it all the same. The request for [stop] waits for
-    /// it before it is kept.
+    /// at all, may be on it all the same. A request of [stops] waits as its
+    /// stop says.
     DuetUploader keeping(
       UiStateStore store, {
-      _Stop? stop,
+      List<_Stop> stops = const [],
       Future<http.Response> Function()? answer,
     }) =>
         DuetUploader(
@@ -111,17 +148,45 @@ void main() {
             final sent = jsonDecode(request.body) as Map;
             final account = '${(sent['account'] as Map)['key']}';
             final clear = sent['clear'] == true;
-            if (stop != null &&
-                !stop.reached.isCompleted &&
-                stop.account == account &&
-                stop.clear == clear) {
-              stop.reached.complete();
-              await stop.go.future;
-            }
-            if (clear) {
-              onConnector.remove(account);
-            } else {
+            final stop = stops
+                .where((s) =>
+                    !s.reached.isCompleted &&
+                    s.account == account &&
+                    s.clear == clear)
+                .firstOrNull;
+            // What the connector does with it: true where it kept it.
+            bool keep(int began) {
+              if (clear) {
+                onConnector.remove(account);
+                generations[account] = (generations[account] ?? 0) + 1;
+                return true;
+              }
+              if ((generations[account] ?? 0) != began) return false;
               onConnector.add(account);
+              return true;
+            }
+
+            var began = generations[account] ?? 0;
+            if (stop != null) {
+              stop.reached.complete();
+              if (stop.lost) {
+                unawaited(stop.go.future.then((_) {
+                  keep(generations[account] ?? 0);
+                  stop.kept.complete();
+                }));
+                throw TimeoutException('no answer');
+              }
+              await stop.go.future;
+              if (!stop.begun) began = generations[account] ?? 0;
+            }
+            final kept = keep(began);
+            if (stop != null) {
+              stop.kept.complete();
+              if (stop.held) await stop.answer.future;
+            }
+            if (!kept) {
+              return http.Response(
+                  jsonEncode({'stored': 0, 'clearedMeanwhile': true}), 200);
             }
             return answer == null ? http.Response('{}', 200) : await answer();
           }),
@@ -152,6 +217,7 @@ void main() {
       status = 200;
       now = DateTime.now();
       onConnector = {};
+      generations = {};
       await inboxOf('acct-personal');
       await inboxOf('acct-side');
     });
@@ -392,7 +458,7 @@ void main() {
           accounts: {'acct-personal', 'acct-side'},
         ));
         final stop = _Stop('acct-side');
-        final stopped = keeping(ui, stop: stop).run();
+        final stopped = keeping(ui, stops: [stop]).run();
         addTearDown(() async {
           stop.go.complete();
           await stopped;
@@ -416,6 +482,32 @@ void main() {
             reason: 'what the connector took is not sent again');
         expect(again, hasLength(DuetUploader.newest - DuetUploader.perPass));
       });
+    });
+
+    test('an upload with no new mail leaves the record of what was sent '
+        'unwritten: each write is one to the device', () async {
+      final store = _Counting();
+      await store.writeString(
+        UiStateKeys.duet,
+        const DuetSettings(enabled: true, accounts: {'acct-personal'})
+            .toJson(),
+      );
+      await secrets.writeSecret(
+          DuetUploader.keyName, 'KEY1-KEY2-KEY3-KEY4-KEY5-KEY6');
+      await keeping(store).run();
+      now = now.add(const Duration(minutes: 6));
+      await keeping(store).run();
+      // A message gone from the Inbox: sent again, with nothing new.
+      final inbox = (await engine.cachedFolders('acct-personal'))
+          .firstWhere((f) => f.role == FolderRole.inbox);
+      final list = await engine.cachedMessages(inbox.id, limit: 500);
+      await engine.deleteMessages([list.last.id]);
+      now = now.add(const Duration(minutes: 6));
+      store.writes.clear();
+      await keeping(store).run();
+      expect(requests, hasLength(3));
+      expect(body(2)['messages'], isEmpty);
+      expect(store.writes[UiStateKeys.duetSent], isNull);
     });
 
     group('a pass that would change nothing on the connector (#185)', () {
@@ -756,7 +848,7 @@ void main() {
             // Its settings read as its pass begins, with Side ticked.
             worker = await _copy();
             final sending = _Stop('acct-side');
-            final pass = keeping(worker, stop: sending).run();
+            final pass = keeping(worker, stops: [sending]).run();
             await sending.reached.future;
             expect(body(requests.length - 1)['messages'] as List,
                 newMail ? hasLength(1) : isEmpty);
@@ -768,7 +860,7 @@ void main() {
             );
             now = now.add(const Duration(seconds: 30));
             final sendNow = _Stop('acct-personal');
-            final tapped = keeping(app, stop: sendNow).run(force: true);
+            final tapped = keeping(app, stops: [sendNow]).run(force: true);
             await sendNow.reached.future;
             expect(onConnector, isNot(contains('acct-side')),
                 reason: 'cleared by Send now');
@@ -831,7 +923,7 @@ void main() {
             now = now.add(const Duration(minutes: 6));
             worker = await _copy();
             final sending = _Stop('acct-personal');
-            final pass = keeping(worker, stop: sending).run();
+            final pass = keeping(worker, stops: [sending]).run();
             await sending.reached.future;
 
             // Switched off, and Send now: it clears both, and is held at
@@ -846,7 +938,7 @@ void main() {
             final off = requests.length;
             now = now.add(const Duration(seconds: 30));
             final clearing = _Stop('acct-side', clear: true);
-            final tapped = keeping(app, stop: clearing).run(force: true);
+            final tapped = keeping(app, stops: [clearing]).run(force: true);
             await clearing.reached.future;
             sending.go.complete();
             await pass;
@@ -861,6 +953,361 @@ void main() {
             await keeping(app).run();
             expect(onConnector, isEmpty);
             expect(await recordIn(app), isEmpty);
+          });
+        });
+
+        group('an upload and a clear that cross (Duet review #5, #6)', () {
+          // A second read of the fixes: the record could still lose an
+          // account the connector held, or count as sent mail a clear had
+          // taken, when an upload and a clear crossed, or a pass was
+          // stopped between them.
+          const both = DuetSettings(
+            enabled: true,
+            accounts: {'acct-personal', 'acct-side'},
+          );
+          const personalOnly =
+              DuetSettings(enabled: true, accounts: {'acct-personal'});
+
+          Future<void> tick(DuetSettings settings) =>
+              app.writeString(UiStateKeys.duet, settings.toJson());
+
+          setUp(() => tick(both));
+
+          /// Both accounts' newest all sent, by the app.
+          Future<void> bothSent() async {
+            await keeping(app).run();
+            now = now.add(const Duration(minutes: 6));
+            await keeping(app).run();
+            expect(onConnector, {'acct-personal', 'acct-side'});
+          }
+
+          /// New mail in Side (Personal's newest, moved there, so
+          /// Personal's Inbox changes too): its id there.
+          Future<String> newInSide() async {
+            final inbox = await inboxIdOf('acct-personal');
+            final m = (await engine.cachedMessages(inbox, limit: 1)).single;
+            final moves = await engine.moveMessages(
+                [m.id], await inboxIdOf('acct-side'));
+            return moves.single.movedIds.single;
+          }
+
+          /// The ids Side's uploads from the [from]th request on carried.
+          Set<Object?> sentOfSide(int from) => {
+                for (var i = from; i < requests.length; i++)
+                  if (body(i)['clear'] != true &&
+                      (body(i)['account'] as Map)['key'] == 'acct-side')
+                    ...idsIn(i),
+              };
+
+          /// [n] passes of the app, six minutes apart.
+          Future<void> passes(int n) async {
+            for (var i = 0; i < n; i++) {
+              now = now.add(const Duration(minutes: 6));
+              await keeping(app).run();
+            }
+          }
+
+          /// A third account, which comes after Side in a pass, ticked
+          /// with the two and not yet sent: its id.
+          Future<String> third() async {
+            final orders = await engine.addOAuthAccount(
+              displayName: 'Orders',
+              emailAddress: 'orders@example.com',
+              provider: MailProvider.outlook,
+              token: OAuthToken(
+                accessToken: 'a',
+                refreshToken: 'r',
+                expiresAt: DateTime.utc(2030),
+              ),
+            );
+            await tick(DuetSettings(
+              enabled: true,
+              accounts: {'acct-personal', 'acct-side', orders.id},
+            ));
+            return orders.id;
+          }
+
+          /// The record without Side: the other pass's write landing just
+          /// after this one's, from a read just before it (each reads the
+          /// record and writes it back a moment later).
+          Future<void> sideLost() async {
+            final record = await recordIn(app)..remove('acct-side');
+            await app.writeString(UiStateKeys.duetSent, jsonEncode(record));
+          }
+
+          test('a worker stopped once its upload reached the connector after '
+              "Send now's clear: Side cleared again until none can come",
+              () async {
+            await bothSent();
+            await oneGoneFrom('acct-side');
+            now = now.add(const Duration(minutes: 6));
+            worker = await _copy();
+            final going = _Stop('acct-side', held: true);
+            final stopped = keeping(worker, stops: [going]).run();
+            addTearDown(() async {
+              going.letGo();
+              await stopped;
+            });
+            await going.reached.future;
+
+            await tick(personalOnly);
+            now = now.add(const Duration(seconds: 30));
+            await keeping(app).run(force: true);
+            expect(onConnector, {'acct-personal'});
+
+            // The worker's upload reaches the connector after the clear,
+            // and the worker is stopped before the answer comes.
+            going.go.complete();
+            await going.kept.future;
+            expect(onConnector, contains('acct-side'));
+            await passes(1);
+            expect(onConnector, {'acct-personal'}, reason: 'cleared again');
+
+            // Once no upload of it can still come, off the record.
+            now = now.add(DuetUploader.inFlight);
+            await keeping(app).run();
+            expect(await recordIn(app), isNot(contains('acct-side')));
+            final from = requests.length;
+            await passes(1);
+            expect(since(from).cleared, isEmpty);
+          });
+
+          test('an upload not answered in time may still reach the '
+              'connector: Side unticked is cleared again while it may',
+              () async {
+            await bothSent();
+            await oneGoneFrom('acct-side');
+            now = now.add(const Duration(minutes: 6));
+            worker = await _copy();
+            final slow = _Stop('acct-side', lost: true);
+            final late = await keeping(worker, stops: [slow]).run();
+            expect(late.line, 'Could not reach the connector.');
+
+            await tick(personalOnly);
+            now = now.add(const Duration(seconds: 30));
+            await keeping(app).run(force: true);
+            expect(onConnector, {'acct-personal'});
+
+            // The connector keeps it all the same, after the clear.
+            slow.go.complete();
+            await slow.kept.future;
+            expect(onConnector, contains('acct-side'));
+            await passes(1);
+            expect(onConnector, {'acct-personal'}, reason: 'cleared again');
+          });
+
+          test('Side ticked again at once: mail the clear took after the '
+              'worker sent it is not counted sent, and goes again', () async {
+            await bothSent();
+            final m = await newInSide();
+            now = now.add(const Duration(minutes: 6));
+            worker = await _copy();
+            final first = _Stop('acct-personal');
+            final going = _Stop('acct-side', held: true);
+            final pass = keeping(worker, stops: [first, going]).run();
+            await first.reached.future;
+
+            // Unticked, and Send now, whose clear is on its way.
+            await tick(personalOnly);
+            now = now.add(const Duration(seconds: 30));
+            final clearing = _Stop('acct-side', clear: true);
+            final sendNow = keeping(app, stops: [clearing]).run(force: true);
+            await clearing.reached.future;
+
+            // Ticked again at once: the worker sends Side, m with it.
+            await tick(both);
+            first.go.complete();
+            await going.reached.future;
+            going.go.complete();
+            await going.kept.future;
+            expect(idsIn(requests.length - 1), contains(m));
+
+            // The clear comes after it, and Send now ends before the
+            // worker has its answer.
+            clearing.go.complete();
+            await sendNow;
+            expect(onConnector, isNot(contains('acct-side')));
+            going.answer.complete();
+            await pass;
+            expect((await recordIn(app))['acct-side'] as List,
+                isNot(contains(m)),
+                reason: 'the clear took it');
+            final from = requests.length;
+            await passes(2);
+            expect(sentOfSide(from), contains(m));
+          });
+
+          test('an upload the connector gave way to a clear counts nothing, '
+              'Send now stopped after its clear', () async {
+            await bothSent();
+            final m = await newInSide();
+            now = now.add(const Duration(minutes: 6));
+            worker = await _copy();
+            final first = _Stop('acct-personal');
+            final going = _Stop('acct-side', begun: true);
+            final pass = keeping(worker, stops: [first, going]).run();
+            await first.reached.future;
+
+            await tick(personalOnly);
+            now = now.add(const Duration(seconds: 30));
+            final clearing = _Stop('acct-side', clear: true);
+            final stopped = _Stop('acct-personal');
+            final sendNow =
+                keeping(app, stops: [clearing, stopped]).run(force: true);
+            addTearDown(() async {
+              stopped.letGo();
+              await sendNow;
+            });
+            await clearing.reached.future;
+
+            // Ticked again at once; the connector has begun the worker's
+            // upload of Side when the clear comes.
+            await tick(both);
+            first.go.complete();
+            await going.reached.future;
+            clearing.go.complete();
+            await stopped.reached.future;
+            going.go.complete();
+            await pass;
+            expect(onConnector, isNot(contains('acct-side')),
+                reason: 'given way to the clear');
+            expect((await recordIn(app))['acct-side'] as List,
+                isNot(contains(m)),
+                reason: 'the connector kept none of it');
+            final from = requests.length;
+            await passes(2);
+            expect(sentOfSide(from), contains(m));
+          });
+
+          test('an upload the clear took, answered after it, counts nothing, '
+              'Send now stopped after its clear', () async {
+            await bothSent();
+            final m = await newInSide();
+            now = now.add(const Duration(minutes: 6));
+            worker = await _copy();
+            final going = _Stop('acct-side', held: true);
+            final pass = keeping(worker, stops: [going]).run();
+            await going.reached.future;
+            going.go.complete();
+            await going.kept.future;
+            expect(idsIn(requests.length - 1), contains(m));
+
+            // Its answer held: Side unticked, and Send now clears it, and
+            // is stopped after.
+            await tick(personalOnly);
+            now = now.add(const Duration(seconds: 30));
+            final stopped = _Stop('acct-personal');
+            final sendNow = keeping(app, stops: [stopped]).run(force: true);
+            addTearDown(() async {
+              stopped.letGo();
+              await sendNow;
+            });
+            await stopped.reached.future;
+            expect(onConnector, isNot(contains('acct-side')));
+
+            await tick(both);
+            going.answer.complete();
+            await pass;
+            expect((await recordIn(app))['acct-side'] as List,
+                isNot(contains(m)),
+                reason: 'the clear took it');
+            final from = requests.length;
+            await passes(2);
+            expect(sentOfSide(from), contains(m));
+          });
+
+          test('a pass stopped after its clear: Side ticked again has its '
+              'mail sent again', () async {
+            await bothSent();
+            await tick(personalOnly);
+            await oneGoneFrom('acct-personal');
+            now = now.add(const Duration(minutes: 6));
+            final stopped = _Stop('acct-personal');
+            final pass = keeping(app, stops: [stopped]).run();
+            addTearDown(() async {
+              stopped.letGo();
+              await pass;
+            });
+            await stopped.reached.future;
+            expect(onConnector, isNot(contains('acct-side')));
+
+            await tick(both);
+            final from = requests.length;
+            await passes(1);
+            expect(sentOfSide(from), hasLength(DuetUploader.perPass));
+          });
+
+          test('a cleared account comes off the record with its stamp',
+              () async {
+            await bothSent();
+            await tick(personalOnly);
+            await passes(1);
+            expect(onConnector, {'acct-personal'});
+            expect(await recordIn(app), isNot(contains('acct-side')));
+            final stamps = jsonDecode(
+                await app.readFresh(UiStateKeys.duetUploads) ?? '{}') as Map;
+            expect(stamps.keys, ['acct-personal']);
+          });
+
+          test('Side lost from the record while its upload was on its way: '
+              'put back as it is answered, with nothing counted', () async {
+            await bothSent();
+            final m = await newInSide();
+            final orders = await third();
+            now = now.add(const Duration(minutes: 6));
+            worker = await _copy();
+            final going = _Stop('acct-side', held: true);
+            final killed = _Stop(orders);
+            final pass = keeping(worker, stops: [going, killed]).run();
+            addTearDown(() async {
+              killed.letGo();
+              await pass;
+            });
+            await going.reached.future;
+            going.go.complete();
+            await going.kept.future;
+            expect(idsIn(requests.length - 1), contains(m));
+            await sideLost();
+            going.answer.complete();
+            // Stopped at its next upload, before its pass ends.
+            await killed.reached.future;
+            expect(await recordIn(app), containsPair('acct-side', isEmpty),
+                reason: 'a clear may have taken it');
+
+            await tick(DuetSettings(
+              enabled: true,
+              accounts: {'acct-personal', orders},
+            ));
+            await passes(1);
+            expect(onConnector, isNot(contains('acct-side')));
+          });
+
+          test('Side lost from the record after its answer: put back as the '
+              'pass ends', () async {
+            await bothSent();
+            await newInSide();
+            final orders = await third();
+            now = now.add(const Duration(minutes: 6));
+            worker = await _copy();
+            final last = _Stop(orders);
+            final pass = keeping(worker, stops: [last]).run();
+            addTearDown(() async {
+              last.letGo();
+              await pass;
+            });
+            await last.reached.future;
+            expect(onConnector, contains('acct-side'));
+            await sideLost();
+            last.go.complete();
+            await pass;
+            expect(await recordIn(app), contains('acct-side'));
+
+            await tick(DuetSettings(
+              enabled: true,
+              accounts: {'acct-personal', orders},
+            ));
+            await passes(1);
+            expect(onConnector, isNot(contains('acct-side')));
           });
         });
       });
