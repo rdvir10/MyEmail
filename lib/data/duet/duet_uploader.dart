@@ -147,7 +147,8 @@ class DuetUploader {
         if (onIt.contains(id)) continue;
         // Nothing of it counted sent from here on, kept so if the pass is
         // stopped after the clear: ticked again, its mail was never sent.
-        stamps[id] = await _uncount(id);
+        final left = await _uncount(id);
+        stamps[id] = left;
         final answer = await _post(client, settings, key, {
           'account': {'key': id},
           'clear': true,
@@ -156,6 +157,7 @@ class DuetUploader {
           problems.add(problem);
         } else {
           cleared.add(id);
+          await _afterClear(id, left);
         }
       }
       for (final account in accounts) {
@@ -431,6 +433,24 @@ class DuetUploader {
     return stamp;
   }
 
+  /// Once [id]'s clear is answered: an upload of it noted since [_uncount]
+  /// left its stamp [left] may have reached the connector before the clear
+  /// did, its mail counted sent though the clear took it, so nothing of it
+  /// counts, at once, not only as the pass ends: a pass stopped before then
+  /// left it counted, never to be sent again. The pass's own copy of the
+  /// stamp stays [left], so [_keepSent] keeps the account on the record and
+  /// the next pass clears it again.
+  Future<void> _afterClear(String id, String left) async {
+    final stamps = await _readStamps();
+    if (stamps[id] == left) return;
+    stamps[id] = _renewed(stamps[id], _clock());
+    await ui.writeString(UiStateKeys.duetUploads, jsonEncode(stamps));
+    final kept = await _readSent();
+    if (kept[id]?.isEmpty == true) return;
+    kept[id] = [];
+    await ui.writeString(UiStateKeys.duetSent, jsonEncode(kept));
+  }
+
   /// The record of what is on the connector as this pass leaves it, put
   /// with the record as the device has it now. The app and the worker pass
   /// each with its own copy, and can pass at once (Send now over a worker's
@@ -495,8 +515,9 @@ class DuetUploader {
   }
 
   /// How long an upload may still reach the connector after it went: the
-  /// minute this side waits for an answer, and the connector's own limit
-  /// (Vercel's, five minutes at most), with room to spare.
+  /// minute this side waits for an answer, and the connector's own limit,
+  /// with room to spare. That limit is Vercel's default of 300 seconds, as
+  /// the connector sets no maxDuration: raised there, this must go up too.
   static const inFlight = Duration(minutes: 10);
 
   static final _random = Random();

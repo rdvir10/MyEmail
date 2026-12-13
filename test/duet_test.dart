@@ -1309,6 +1309,95 @@ void main() {
             await passes(1);
             expect(onConnector, isNot(contains('acct-side')));
           });
+
+          test('Side ticked again at once, the worker sending it after Send '
+              "now's clear set out: what the clear took is not counted, Send "
+              'now stopped once its clear is answered', () async {
+            await bothSent();
+            final m = await newInSide();
+            now = now.add(const Duration(minutes: 6));
+            worker = await _copy();
+            final first = _Stop('acct-personal');
+            final pass = keeping(worker, stops: [first]).run();
+            await first.reached.future;
+
+            // Unticked, and Send now: nothing of Side counted, and its
+            // clear on its way.
+            await tick(personalOnly);
+            now = now.add(const Duration(seconds: 30));
+            final clearing = _Stop('acct-side', clear: true);
+            final stopped = _Stop('acct-personal');
+            final sendNow =
+                keeping(app, stops: [clearing, stopped]).run(force: true);
+            addTearDown(() async {
+              stopped.letGo();
+              await sendNow;
+            });
+            await clearing.reached.future;
+
+            // Ticked again at once: the worker sends Side, m with it, which
+            // the connector keeps and the answer counts.
+            await tick(both);
+            final from = requests.length;
+            first.go.complete();
+            await pass;
+            expect(sentOfSide(from), contains(m));
+            expect((await recordIn(app))['acct-side'] as List, contains(m));
+
+            // The clear comes after it, and Send now is stopped once it has
+            // the clear's answer.
+            clearing.go.complete();
+            await stopped.reached.future;
+            expect(onConnector, isNot(contains('acct-side')));
+            expect((await recordIn(app))['acct-side'] as List,
+                isNot(contains(m)),
+                reason: 'the clear took it');
+            final after = requests.length;
+            await passes(2);
+            expect(sentOfSide(after), contains(m));
+          });
+
+          test('an upload answered while another of the same account is on '
+              'its way leaves that one pending: Side cleared again once it '
+              'comes', () async {
+            await bothSent();
+            await oneGoneFrom('acct-side');
+            now = now.add(const Duration(minutes: 6));
+            // Send now sends Side, which the connector keeps; its answer
+            // waits.
+            final first = _Stop('acct-side', held: true);
+            final sendNow = keeping(app, stops: [first]).run(force: true);
+            await first.reached.future;
+            first.go.complete();
+            await first.kept.future;
+
+            // At its next pass the worker sends Side too, and is stopped
+            // before the connector has it, never to have its answer.
+            now = now.add(const Duration(minutes: 6));
+            worker = await _copy();
+            final second = _Stop('acct-side', held: true);
+            final stopped = keeping(worker, stops: [second]).run();
+            addTearDown(() async {
+              second.letGo();
+              await stopped;
+            });
+            await second.reached.future;
+            // Send now has its answer while the worker's is on its way.
+            first.answer.complete();
+            await sendNow;
+
+            await tick(personalOnly);
+            now = now.add(const Duration(seconds: 30));
+            await keeping(app).run(force: true);
+            expect(onConnector, {'acct-personal'});
+
+            // The worker's upload reaches the connector after the clear.
+            second.go.complete();
+            await second.kept.future;
+            expect(onConnector, contains('acct-side'));
+            await passes(1);
+            expect(onConnector, {'acct-personal'}, reason: 'cleared again');
+          });
         });
       });
     });
