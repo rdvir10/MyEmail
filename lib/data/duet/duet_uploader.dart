@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math' show Random;
 
 import 'package:cryptography/cryptography.dart' show Sha256;
 import 'package:flutter/foundation.dart' show debugPrint;
@@ -82,7 +83,10 @@ class DuetUploader {
     bool force = false,
     Duration every = const Duration(minutes: 5),
   }) async {
-    final settings = DuetSettings.fromJson(ui.readString(UiStateKeys.duet));
+    // As the device has them: the worker's copy was read as its pass
+    // began, after a mail check that can take minutes, and could still have
+    // an account Ron had unticked since. Read again as each account goes.
+    final settings = await _readSettings();
     final key = (await secrets.readSecret(keyName))?.trim() ?? '';
     // With no key nothing is sent, nor cleared: the Duet screen says to
     // empty it only once what was sent is cleared.
@@ -106,10 +110,17 @@ class DuetUploader {
     // Read as what was sent is, and for the same reason: the worker's
     // posts are the connector's as much as the app's.
     final posted = await _readPosted();
+    // Each account's upload stamp as this pass found it, before any clear
+    // goes: see [_keepSent].
+    final stamps = await _readStamps();
     // This pass's word on each account it sends: what the connector took,
     // or not known. Put with what the device has at the end: see
     // [_keepPosted].
     final changed = <String, _Posted>{};
+    // The accounts this pass cleared from the connector, and those it sent
+    // to, whatever the answer: put with the record at the end.
+    final cleared = <String>{};
+    final sentTo = <String>{};
 
     final client = _given ?? http.Client();
     var sent = 0;
@@ -126,16 +137,16 @@ class DuetUploader {
           for (final id in settings.accounts)
             if (here.isEmpty || here.contains(id)) id,
       };
-      for (final id in sentIds.keys.toList()) {
+      for (final id in sentIds.keys) {
         if (onIt.contains(id)) continue;
-        final cleared = await _post(client, settings, key, {
+        final problem = await _post(client, settings, key, {
           'account': {'key': id},
           'clear': true,
         });
-        if (cleared == null) {
-          sentIds.remove(id);
+        if (problem == null) {
+          cleared.add(id);
         } else {
-          problems.add(cleared);
+          problems.add(problem);
         }
       }
       for (final account in accounts) {
@@ -184,12 +195,15 @@ class DuetUploader {
             _unchanged(posted[account.id], digest, now)) {
           continue;
         }
+        // Unticked, or switched off, since the pass began: not sent. What
+        // was sent of it before is cleared at the next pass.
+        if (!_sends(await _readSettings(), account.id)) continue;
         // On the record before it goes, with nothing counted sent: the
         // connector keeps an upload before it answers, so one answered
         // otherwise, or not at all, or a pass stopped on its way, may have
         // left it there, and only an account on the record is cleared.
-        sentIds.putIfAbsent(account.id, () => []);
         await _noteSent(account.id);
+        sentTo.add(account.id);
         final problem = await _post(client, settings, key, {
           'account': about,
           'messages': messages,
@@ -201,24 +215,25 @@ class DuetUploader {
           // not assumed. A digest no upload has, so it never stands for
           // one, and another pass sees that this one sent it.
           changed[account.id] = (digest: '', at: now);
+          // On the record again all the same: a pass that cleared it
+          // meanwhile may have taken it off before this reached the
+          // connector.
+          await _noteSent(account.id);
           continue;
         }
         changed[account.id] = (digest: digest, at: now);
         sent += messages.length;
-        final ids = [for (final m in messages) '${m['id']}'];
-        sentIds[account.id] =
-            [...ids, ...?sentIds[account.id]].take(remembered).toList();
         // Kept at once, not only at the end: a pass stopped after this would
         // send the same mail again.
-        await _noteSent(account.id, ids);
+        await _noteSent(account.id, [for (final m in messages) '${m['id']}']);
       }
     } catch (e) {
       problems.add('$e');
     } finally {
       if (_given == null) client.close();
     }
-    await ui.writeString(UiStateKeys.duetSent, jsonEncode(sentIds));
-    await _keepPosted(posted, changed, sentIds);
+    final kept = await _keepSent(stamps, cleared, sentTo);
+    await _keepPosted(posted, changed, kept);
     // A pass that left every account alone says Up to date, which it is.
     final line = switch (sent) {
       _ when problems.isNotEmpty => problems.first,
@@ -330,11 +345,83 @@ class DuetUploader {
   /// sent to it, put with the record as the device has it now: the worker
   /// and the app each keep it, and one written whole from what was read at
   /// the start of a pass would take out what the other wrote meanwhile.
+  ///
+  /// Called as each upload goes and once it is answered, it gives the
+  /// account a new upload stamp first, for [_keepSent]. One taken off the
+  /// record meanwhile goes back on with nothing counted sent: a clear may
+  /// have taken what was.
   Future<void> _noteSent(String id, [List<String> ids = const []]) async {
+    final stamps = await _readStamps();
+    stamps[id] = '${DateTime.now().microsecondsSinceEpoch}.'
+        '${_random.nextInt(0xFFFFFFFF)}';
+    await ui.writeString(UiStateKeys.duetUploads, jsonEncode(stamps));
     final kept = await _readSent();
-    kept[id] = {...ids, ...?kept[id]}.take(remembered).toList();
+    final was = kept[id];
+    kept[id] = was == null ? [] : {...ids, ...was}.take(remembered).toList();
     await ui.writeString(UiStateKeys.duetSent, jsonEncode(kept));
   }
+
+  static final _random = Random();
+
+  /// The record of what is on the connector as this pass leaves it, put
+  /// with the record as the device has it now. The app and the worker pass
+  /// each with its own copy, and can pass at once (Send now over a worker's
+  /// pass): written back whole from what was read at the start, the last to
+  /// finish won, and an account the other had sent to after this pass
+  /// cleared it came off the record while on the connector, never cleared.
+  ///
+  /// So each account this pass sent to ([sentTo]) stays on it, whatever the
+  /// answer, and one it [cleared] comes off only if its upload stamp is as
+  /// this pass found it in [stamps]: no pass has sent to it since. Each
+  /// upload renews the stamp as it goes and once it is answered (see
+  /// [_noteSent]), so one that reached the connector after the clear has
+  /// renewed it by the time it is answered; one answered later still puts
+  /// the account back itself. The ids sent would not do: an upload with no
+  /// new mail leaves them as they were. One kept is kept with nothing
+  /// counted sent, since the clear took what was sent before it.
+  Future<Map<String, List<String>>> _keepSent(
+    Map<String, String> stamps,
+    Set<String> cleared,
+    Set<String> sentTo,
+  ) async {
+    if (cleared.isEmpty && sentTo.isEmpty) return _readSent();
+    final latest = await _readStamps();
+    final kept = await _readSent();
+    for (final id in sentTo) {
+      kept.putIfAbsent(id, () => []);
+    }
+    for (final id in cleared) {
+      if (latest[id] == stamps[id]) {
+        kept.remove(id);
+      } else {
+        kept[id] = [];
+      }
+    }
+    await ui.writeString(UiStateKeys.duetSent, jsonEncode(kept));
+    return kept;
+  }
+
+  /// Each account's upload stamp, as the device has it: see [_keepSent].
+  Future<Map<String, String>> _readStamps() async {
+    try {
+      final j = jsonDecode(await _readNow(UiStateKeys.duetUploads) ?? '{}');
+      if (j is! Map) return {};
+      return {
+        for (final MapEntry(:key, :value) in j.entries)
+          if (key is String && value is String) key: value,
+      };
+    } on FormatException {
+      return {};
+    }
+  }
+
+  /// Settings, Claude (Duet), as the device has them now.
+  Future<DuetSettings> _readSettings() async =>
+      DuetSettings.fromJson(await _readNow(UiStateKeys.duet));
+
+  /// Whether [settings] send [id]'s Inbox: switched on, and it ticked.
+  static bool _sends(DuetSettings settings, String id) =>
+      settings.enabled && settings.accounts.contains(id);
 
   Future<Map<String, List<String>>> _readSent() async {
     try {

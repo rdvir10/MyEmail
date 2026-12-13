@@ -41,12 +41,14 @@ class _HeldSecrets extends MemoryCredentialStore {
   }
 }
 
-/// A pass stopped on its way at the upload of [account], before the
-/// connector keeps it: [reached] once it is sent, kept once [go] completes.
+/// A pass stopped on its way at the upload of [account] (its clear, where
+/// [clear]), before the connector keeps it: [reached] once it is sent, kept
+/// once [go] completes.
 class _Stop {
-  _Stop(this.account);
+  _Stop(this.account, {this.clear = false});
 
   final String account;
+  final bool clear;
   final reached = Completer<void>();
   final go = Completer<void>();
 }
@@ -112,7 +114,7 @@ void main() {
             if (stop != null &&
                 !stop.reached.isCompleted &&
                 stop.account == account &&
-                !clear) {
+                stop.clear == clear) {
               stop.reached.complete();
               await stop.go.future;
             }
@@ -715,6 +717,151 @@ void main() {
           expect(personal(from), hasLength(1),
               reason: 'which of the two it took last is not known');
           expect(personal(from).single['keep'] as List, isNot(contains(m)));
+        });
+
+        group('an account unticked meanwhile is still cleared (Duet review '
+            '#6)', () {
+          // Ron unticked Side and tapped Send now while the worker, which
+          // had read his settings minutes before, was sending it. Send now
+          // cleared Side, the worker's upload reached the connector after
+          // that, and Send now then wrote back the record it had read at
+          // its start, without Side, over the worker's: Side stayed on the
+          // connector with nothing to say so, never to be cleared.
+          setUp(() => app.writeString(
+                UiStateKeys.duet,
+                const DuetSettings(
+                  enabled: true,
+                  accounts: {'acct-personal', 'acct-side'},
+                ).toJson(),
+              ));
+
+          /// Both accounts' newest all sent; then something of Side's for
+          /// the worker to send, [newMail] or only a message gone from its
+          /// Inbox. The worker's upload is held on its way while Ron
+          /// unticks Side and taps Send now, whose pass clears Side and is
+          /// held in turn, at Personal's upload, until the worker's has
+          /// ended.
+          Future<void> untickedMeanwhile({required bool newMail}) async {
+            await keeping(app).run();
+            now = now.add(const Duration(minutes: 6));
+            await keeping(app).run();
+            if (newMail) {
+              final inbox = await inboxIdOf('acct-personal');
+              final m = (await engine.cachedMessages(inbox, limit: 1)).single;
+              await engine.moveMessages([m.id], await inboxIdOf('acct-side'));
+            } else {
+              await oneGoneFrom('acct-side');
+            }
+            now = now.add(const Duration(minutes: 6));
+            // Its settings read as its pass begins, with Side ticked.
+            worker = await _copy();
+            final sending = _Stop('acct-side');
+            final pass = keeping(worker, stop: sending).run();
+            await sending.reached.future;
+            expect(body(requests.length - 1)['messages'] as List,
+                newMail ? hasLength(1) : isEmpty);
+
+            await app.writeString(
+              UiStateKeys.duet,
+              const DuetSettings(enabled: true, accounts: {'acct-personal'})
+                  .toJson(),
+            );
+            now = now.add(const Duration(seconds: 30));
+            final sendNow = _Stop('acct-personal');
+            final tapped = keeping(app, stop: sendNow).run(force: true);
+            await sendNow.reached.future;
+            expect(onConnector, isNot(contains('acct-side')),
+                reason: 'cleared by Send now');
+
+            sending.go.complete();
+            await pass;
+            expect(onConnector, contains('acct-side'),
+                reason: "the worker's upload came after the clear");
+            sendNow.go.complete();
+            await tapped;
+          }
+
+          /// Side on the record, and cleared at the next pass.
+          Future<void> stillCleared() async {
+            expect(await recordIn(app), containsPair('acct-side', isEmpty),
+                reason: 'nothing counted sent: the clear took what was');
+            now = now.add(const Duration(minutes: 6));
+            final from = requests.length;
+            await keeping(app).run();
+            expect(since(from).cleared, ['acct-side']);
+            expect(onConnector, {'acct-personal'});
+          }
+
+          test("the worker's upload of Side with new mail", () async {
+            await untickedMeanwhile(newMail: true);
+            await stillCleared();
+          });
+
+          test("the worker's upload of Side with no new mail", () async {
+            // Side's record is then as it was: only when it was last sent
+            // tells the two apart.
+            await untickedMeanwhile(newMail: false);
+            await stillCleared();
+          });
+
+          test("unticked during the worker's mail check: its pass clears it",
+              () async {
+            await keeping(app).run();
+            // The worker's copy, read as it began, before its mail check.
+            worker = await _copy();
+            await app.writeString(
+              UiStateKeys.duet,
+              const DuetSettings(enabled: true, accounts: {'acct-personal'})
+                  .toJson(),
+            );
+            now = now.add(const Duration(minutes: 6));
+            final from = requests.length;
+            await keeping(worker).run();
+            expect(since(from).cleared, ['acct-side']);
+            expect(since(from).sent, ['acct-personal']);
+            expect(onConnector, {'acct-personal'});
+          });
+
+          test('Duet switched off while the worker is sending', () async {
+            await keeping(app).run();
+            now = now.add(const Duration(minutes: 6));
+            await keeping(app).run();
+            await oneGoneFrom('acct-personal');
+            await oneGoneFrom('acct-side');
+            now = now.add(const Duration(minutes: 6));
+            worker = await _copy();
+            final sending = _Stop('acct-personal');
+            final pass = keeping(worker, stop: sending).run();
+            await sending.reached.future;
+
+            // Switched off, and Send now: it clears both, and is held at
+            // Side's clear until the worker's pass has ended.
+            await app.writeString(
+              UiStateKeys.duet,
+              const DuetSettings(
+                enabled: false,
+                accounts: {'acct-personal', 'acct-side'},
+              ).toJson(),
+            );
+            final off = requests.length;
+            now = now.add(const Duration(seconds: 30));
+            final clearing = _Stop('acct-side', clear: true);
+            final tapped = keeping(app, stop: clearing).run(force: true);
+            await clearing.reached.future;
+            sending.go.complete();
+            await pass;
+            clearing.go.complete();
+            await tapped;
+            expect(since(off).sent, isEmpty,
+                reason: 'nothing sent once switched off');
+
+            // Personal reached the connector after its clear: the next
+            // pass clears it.
+            now = now.add(const Duration(minutes: 6));
+            await keeping(app).run();
+            expect(onConnector, isEmpty);
+            expect(await recordIn(app), isEmpty);
+          });
         });
       });
     });

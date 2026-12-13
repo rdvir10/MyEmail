@@ -169,6 +169,12 @@ abstract final class UiStateKeys {
   /// `DuetUploader`. Written by both too, and read the same way.
   static const duetPosted = 'duet.posted.v1';
 
+  /// A stamp for each account, new at each upload of it, as it goes and
+  /// once it is answered, so a pass that cleared an account can tell
+  /// whether another has sent to it since; see `DuetUploader`. Written by
+  /// both too, and read the same way.
+  static const duetUploads = 'duet.uploads.v1';
+
   /// How many days each Microsoft account's password lasts, by account id,
   /// where it is not `PasswordExpiry.defaultDays`; 0 for never. Not in the
   /// backup: the ids are this device's.
