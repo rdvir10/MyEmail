@@ -41,6 +41,16 @@ class _HeldSecrets extends MemoryCredentialStore {
   }
 }
 
+/// A pass stopped on its way at the upload of [account], before the
+/// connector keeps it: [reached] once it is sent, kept once [go] completes.
+class _Stop {
+  _Stop(this.account);
+
+  final String account;
+  final reached = Completer<void>();
+  final go = Completer<void>();
+}
+
 /// MyEmail's half of the connector for Claude (#2): what it sends to the
 /// connector, and Settings, Claude (Duet).
 void main() {
@@ -65,6 +75,9 @@ void main() {
     late int status;
     late DateTime now;
 
+    /// The accounts on the connector, as the requests it kept left them.
+    late Set<String> onConnector;
+
     DuetUploader uploader([UiStateStore? over]) => DuetUploader(
           engine: engine,
           ui: over ?? ui,
@@ -76,8 +89,51 @@ void main() {
           }),
         );
 
+    /// An uploader through [store] whose connector keeps each request in
+    /// [onConnector], then answers it as [answer] says, or with a 200: it
+    /// keeps an upload before it answers, so one answered otherwise, or not
+    /// at all, may be on it all the same. The request for [stop] waits for
+    /// it before it is kept.
+    DuetUploader keeping(
+      UiStateStore store, {
+      _Stop? stop,
+      Future<http.Response> Function()? answer,
+    }) =>
+        DuetUploader(
+          engine: engine,
+          ui: store,
+          secrets: secrets,
+          clock: () => now,
+          client: MockClient((request) async {
+            requests.add(request);
+            final sent = jsonDecode(request.body) as Map;
+            final account = '${(sent['account'] as Map)['key']}';
+            final clear = sent['clear'] == true;
+            if (stop != null &&
+                !stop.reached.isCompleted &&
+                stop.account == account &&
+                !clear) {
+              stop.reached.complete();
+              await stop.go.future;
+            }
+            if (clear) {
+              onConnector.remove(account);
+            } else {
+              onConnector.add(account);
+            }
+            return answer == null ? http.Response('{}', 200) : await answer();
+          }),
+        );
+
     Map<String, Object?> body(int i) =>
         (jsonDecode(requests[i].body) as Map).cast<String, Object?>();
+
+    /// The record of what is on the connector, by account, as the device
+    /// has it: the ids sent.
+    Future<Map<String, Object?>> recordIn(UiStateStore store) async =>
+        (jsonDecode(await store.readFresh(UiStateKeys.duetSent) ?? '{}')
+                as Map)
+            .cast<String, Object?>();
 
     Future<String> inboxOf(String accountId) async {
       final folders = await engine.loadFolders(accountId);
@@ -93,6 +149,7 @@ void main() {
       requests = [];
       status = 200;
       now = DateTime.now();
+      onConnector = {};
       await inboxOf('acct-personal');
       await inboxOf('acct-side');
     });
@@ -269,6 +326,94 @@ void main() {
         hasLength(DuetUploader.perPass),
         reason: 'the newest go again',
       );
+    });
+
+    group('an account the connector may hold is on the record, so it is '
+        'cleared (Duet review #5)', () {
+      // Recorded only once the connector said it took it, and only at the
+      // end of the pass, an account whose first upload was kept but
+      // answered otherwise, or not at all, was never recorded: unticked, or
+      // with the switch off, it was never cleared, and Duet went on reading
+      // that Inbox.
+
+      test('kept but answered with a failure, then unticked', () async {
+        await switchOn(
+            const DuetSettings(enabled: true, accounts: {'acct-personal'}));
+        final failed = await keeping(
+          ui,
+          answer: () async => http.Response('{}', 500),
+        ).run();
+        expect(failed.line, 'The connector refused it (HTTP 500).');
+        expect(onConnector, {'acct-personal'});
+        expect(await recordIn(ui), {'acct-personal': []},
+            reason: 'on the record, with nothing counted sent');
+
+        await switchOn(const DuetSettings(enabled: true));
+        final from = requests.length;
+        await keeping(ui).run(force: true);
+        expect(since(from).cleared, ['acct-personal']);
+        expect(onConnector, isEmpty);
+        final after = requests.length;
+        await keeping(ui).run(force: true);
+        expect(requests, hasLength(after), reason: 'cleared once');
+      });
+
+      test('kept but not answered in time, then switched off', () async {
+        await switchOn(
+            const DuetSettings(enabled: true, accounts: {'acct-personal'}));
+        final failed = await keeping(
+          ui,
+          answer: () async => throw TimeoutException('no answer'),
+        ).run();
+        expect(failed.line, 'Could not reach the connector.');
+        expect(onConnector, {'acct-personal'});
+
+        await ui.writeString(
+          UiStateKeys.duet,
+          const DuetSettings(enabled: false, accounts: {'acct-personal'})
+              .toJson(),
+        );
+        now = now.add(const Duration(minutes: 6));
+        final from = requests.length;
+        final off = await keeping(ui).run();
+        expect(since(from).cleared, ['acct-personal']);
+        expect(off.line, 'Cleared from your connector');
+        expect(onConnector, isEmpty);
+      });
+
+      test('a pass stopped on its way, after an upload the connector took',
+          () async {
+        // The worker's step is cut off after three minutes, and Android may
+        // stop it sooner: what the pass sent was kept only at its end.
+        await switchOn(const DuetSettings(
+          enabled: true,
+          accounts: {'acct-personal', 'acct-side'},
+        ));
+        final stop = _Stop('acct-side');
+        final stopped = keeping(ui, stop: stop).run();
+        addTearDown(() async {
+          stop.go.complete();
+          await stopped;
+        });
+        await stop.reached.future;
+        expect(since(0).sent, ['acct-personal', 'acct-side']);
+        Set<Object?> idsIn(int i) =>
+            {for (final m in (body(i)['messages'] as List).cast<Map>()) m['id']};
+        final taken = idsIn(0);
+        expect(taken, hasLength(DuetUploader.perPass));
+
+        // Side unticked, and the next pass.
+        await switchOn(
+            const DuetSettings(enabled: true, accounts: {'acct-personal'}));
+        final from = requests.length;
+        await keeping(ui).run(force: true);
+        expect(since(from).cleared, ['acct-side']);
+        expect(since(from).sent, ['acct-personal']);
+        final again = idsIn(requests.length - 1);
+        expect(again.intersection(taken), isEmpty,
+            reason: 'what the connector took is not sent again');
+        expect(again, hasLength(DuetUploader.newest - DuetUploader.perPass));
+      });
     });
 
     group('a pass that would change nothing on the connector (#185)', () {

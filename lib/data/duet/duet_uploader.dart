@@ -26,7 +26,9 @@ typedef _Posted = ({String digest, DateTime at});
 /// day's mail, which the connector deletes once Duet has read it.
 ///
 /// Each message is sent once: the ids sent are kept on the phone, by
-/// account, which is also the record of the accounts on the connector. One
+/// account, which is also the record of the accounts on the connector. An
+/// account goes on it before its first upload, whatever the answer: kept
+/// but answered otherwise, it is on the connector all the same. One
 /// unticked, removed, or every one with the switch off, is cleared from it.
 ///
 /// A keep account with nothing new, its name, its Inbox and the connector's
@@ -182,6 +184,12 @@ class DuetUploader {
             _unchanged(posted[account.id], digest, now)) {
           continue;
         }
+        // On the record before it goes, with nothing counted sent: the
+        // connector keeps an upload before it answers, so one answered
+        // otherwise, or not at all, or a pass stopped on its way, may have
+        // left it there, and only an account on the record is cleared.
+        sentIds.putIfAbsent(account.id, () => []);
+        await _noteSent(account.id);
         final problem = await _post(client, settings, key, {
           'account': about,
           'messages': messages,
@@ -197,10 +205,12 @@ class DuetUploader {
         }
         changed[account.id] = (digest: digest, at: now);
         sent += messages.length;
-        sentIds[account.id] = [
-          for (final m in messages) '${m['id']}',
-          ...?sentIds[account.id],
-        ].take(remembered).toList();
+        final ids = [for (final m in messages) '${m['id']}'];
+        sentIds[account.id] =
+            [...ids, ...?sentIds[account.id]].take(remembered).toList();
+        // Kept at once, not only at the end: a pass stopped after this would
+        // send the same mail again.
+        await _noteSent(account.id, ids);
       }
     } catch (e) {
       problems.add('$e');
@@ -314,6 +324,16 @@ class DuetUploader {
       for (final MapEntry(:key, :value) in kept.entries)
         key: {'digest': value.digest, 'at': value.at.toIso8601String()},
     }));
+  }
+
+  /// [id] on the record of what is on the connector, with [ids] among those
+  /// sent to it, put with the record as the device has it now: the worker
+  /// and the app each keep it, and one written whole from what was read at
+  /// the start of a pass would take out what the other wrote meanwhile.
+  Future<void> _noteSent(String id, [List<String> ids = const []]) async {
+    final kept = await _readSent();
+    kept[id] = {...ids, ...?kept[id]}.take(remembered).toList();
+    await ui.writeString(UiStateKeys.duetSent, jsonEncode(kept));
   }
 
   Future<Map<String, List<String>>> _readSent() async {
