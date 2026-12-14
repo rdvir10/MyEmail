@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:isolate';
 import 'dart:ui' show IsolateNameServer;
 
@@ -30,20 +32,29 @@ import 'package:myemail/domain/calendar_event.dart'
 import 'package:myemail/domain/duet_settings.dart';
 import 'package:myemail/domain/meeting.dart';
 import 'package:myemail/domain/meeting_alerts.dart' show calendarDayPayload;
+import 'package:myemail/domain/error_report.dart' show NeedsSignIn;
 import 'package:myemail/domain/password_expiry.dart' show passwordPayload;
-import 'package:myemail/domain/time_zones.dart' show allTimeZones;
+import 'package:myemail/domain/time_zones.dart'
+    show allTimeZones, ianaZoneOf, isTimeZone;
 import 'package:myemail/state/duet_providers.dart';
 import 'package:myemail/state/providers.dart';
 import 'package:myemail/ui/settings/duet_screen.dart';
+import 'package:myemail/ui/settings/settings_screen.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:shared_preferences_platform_interface/in_memory_shared_preferences_async.dart';
+import 'package:shared_preferences_platform_interface/shared_preferences_async_platform_interface.dart';
 
 /// The sample engine, with meetings that fail as a test says: by title;
-/// and the calendars it was asked to read, by account.
+/// what happens as each is made; and the calendars it was asked to read,
+/// by account.
 class _Calendar extends SampleMailEngine {
   final Map<String, Object> failing = {};
   final List<String> read = [];
+  void Function()? onCreate;
 
   @override
   Future<CreatedMeeting> createMeeting(MeetingDraft meeting) async {
+    onCreate?.call();
     final fail = failing[meeting.title];
     if (fail != null) throw fail;
     return super.createMeeting(meeting);
@@ -105,6 +116,15 @@ DuetMeetingRequest _read(Map<String, Object?> json) =>
 
 const _key = 'KEY1-KEY2-KEY3-KEY4-KEY5-KEY6';
 
+/// A notice as the fake notifier keeps it.
+typedef _Notice = ({
+  int id,
+  String title,
+  String body,
+  String payload,
+  int? colour,
+});
+
 /// MyEmail's half of Duet adding meetings: what it takes from the
 /// connector, what it makes of each, what it reports, and what it says.
 void main() {
@@ -150,8 +170,8 @@ void main() {
   });
 
   group('the drafts', () {
-    test('timed: on the phone\'s zone where none is named, or the one '
-        'named', () {
+    test("timed: on the phone's clock where it names no zone or the "
+        "phone's own; the instants, in UTC, where it names another", () {
       final own = duetMeetingDraft(
         _read(_request(_id(1))),
         accountId: 'h',
@@ -165,45 +185,147 @@ void main() {
       expect(own.end, DateTime(2026, 12, 19, 10, 30));
       expect(own.timeZone, 'Asia/Jerusalem');
 
-      final named = duetMeetingDraft(
-        _read(_request(_id(2), timeZone: 'America/New_York')),
+      // The phone's own named: as New meeting sends it.
+      final same = duetMeetingDraft(
+        _read(_request(_id(2), timeZone: 'Asia/Jerusalem')),
         accountId: 'h',
         deviceZone: 'Asia/Jerusalem',
       );
-      expect(named.start, DateTime(2026, 12, 19, 10),
-          reason: "the figures on New York's clock");
-      expect(named.timeZone, 'America/New_York');
+      expect(same.start, DateTime(2026, 12, 19, 10));
+      expect(same.timeZone, 'Asia/Jerusalem');
+
+      // Another: 10:00 in New York is 15:00 UTC that day. Graph's list of
+      // zone names lacks many; every calendar takes UTC.
+      final named = duetMeetingDraft(
+        _read(_request(_id(3), timeZone: 'America/New_York')),
+        accountId: 'h',
+        deviceZone: 'Asia/Jerusalem',
+      );
+      expect(named.start, DateTime.utc(2026, 12, 19, 15));
+      expect(named.end, DateTime.utc(2026, 12, 19, 15, 30));
+      expect(named.timeZone, 'UTC');
+      const wire = {'dateTime': '2026-12-19T15:00:00', 'timeZone': 'UTC'};
+      expect(GraphCalendarApi.eventJson(named)['start'], wire);
+      expect(GoogleCalendarApi.eventJson(named)['start'], wire);
+      for (final (zone, utc) in [
+        ('Europe/Rome', DateTime.utc(2026, 12, 19, 9)),
+        ('Asia/Ho_Chi_Minh', DateTime.utc(2026, 12, 19, 3)),
+        ('America/Toronto', DateTime.utc(2026, 12, 19, 15)),
+      ]) {
+        final there = duetMeetingDraft(
+          _read(_request(_id(4), timeZone: zone)),
+          accountId: 'h',
+          deviceZone: 'Asia/Jerusalem',
+        );
+        expect((there.start, there.timeZone), (utc, 'UTC'), reason: zone);
+      }
+      // The phone's zone not known: the same.
+      expect(
+          duetMeetingDraft(
+            _read(_request(_id(5), timeZone: 'America/New_York')),
+            accountId: 'h',
+          ).start,
+          DateTime.utc(2026, 12, 19, 15));
 
       // The phone would not say: the figures are its own, and go as UTC.
       final unknown =
-          duetMeetingDraft(_read(_request(_id(3))), accountId: 'h');
+          duetMeetingDraft(_read(_request(_id(6))), accountId: 'h');
       expect(unknown.timeZone, isNull);
       expect(unknown.asSent.timeZone, 'UTC');
 
       // An empty name is none.
       expect(
-          duetMeetingDraft(_read(_request(_id(4), timeZone: ' ')),
+          duetMeetingDraft(_read(_request(_id(7), timeZone: ' ')),
                   accountId: 'h', deviceZone: 'Asia/Jerusalem')
               .timeZone,
           'Asia/Jerusalem');
     });
 
-    test('an old name of a zone is its modern one', () {
-      String? zoneOf(String name) => duetMeetingDraft(
-            _read(_request(_id(1), timeZone: name)),
-            accountId: 'h',
-          ).timeZone;
-      expect(zoneOf('Asia/Calcutta'), 'Asia/Kolkata');
-      expect(zoneOf('US/Eastern'), 'America/New_York');
-      expect(zoneOf('Israel'), 'Asia/Jerusalem');
-      expect(zoneOf('Etc/UTC'), 'UTC');
-      expect(zoneOf('GMT'), 'UTC');
-      expect(zoneOf('UTC'), 'UTC');
+    test('with no zone named or known, Graph is sent the instant in UTC',
+        () async {
+      final sent = <http.Request>[];
+      final api = GraphCalendarApi(
+        accessToken: ({bool force = false}) async => 'token',
+        httpClient: MockClient((r) async {
+          sent.add(r);
+          return http.Response(jsonEncode({'id': 'event-1'}), 201);
+        }),
+      );
+      await api.createEvent(
+          duetMeetingDraft(_read(_request(_id(1))), accountId: 'h'));
+      // 10:00 on this machine's clock, wherever it runs.
+      final utc = DateTime(2026, 12, 19, 10).toUtc();
+      String two(int n) => '$n'.padLeft(2, '0');
+      expect((jsonDecode(sent.single.body) as Map)['start'], {
+        'dateTime': '${utc.year}-${two(utc.month)}-${two(utc.day)}T'
+            '${two(utc.hour)}:${two(utc.minute)}:00',
+        'timeZone': 'UTC',
+      });
+    });
+
+    test("an old name of a zone is its modern one, and the database's "
+        'other names are taken', () {
+      expect(knownZone('Asia/Calcutta'), 'Asia/Kolkata');
+      expect(knownZone('US/Eastern'), 'America/New_York');
+      expect(knownZone('Israel'), 'Asia/Jerusalem');
+      expect(knownZone('Etc/UTC'), 'UTC');
+      expect(knownZone('GMT'), 'UTC');
+      expect(knownZone('UTC'), 'UTC');
       // Every modern name in the table is one the phone knows.
       for (final MapEntry(:key, :value) in oldZoneNames.entries) {
         expect(knownZone(key), value, reason: key);
       }
+      for (final name in [
+        'US/Hawaii',
+        'Canada/Eastern',
+        'Europe/Amsterdam',
+        'Japan',
+      ]) {
+        expect(knownZone(name), name, reason: name);
+      }
       expect(knownZone('Mars/Olympus_Mons'), isNull);
+      expect(knownZone('GMT+03:00'), isNull);
+
+      // And the instants they stand for.
+      DateTime startIn(String zone) => duetMeetingDraft(
+            _read(_request(_id(1), timeZone: zone)),
+            accountId: 'h',
+            deviceZone: 'Asia/Jerusalem',
+          ).start;
+      expect(startIn('US/Hawaii'), DateTime.utc(2026, 12, 19, 20));
+      expect(startIn('Asia/Calcutta'), DateTime.utc(2026, 12, 19, 4, 30));
+      expect(startIn('Japan'), DateTime.utc(2026, 12, 19, 1));
+      expect(startIn('Europe/Amsterdam'), DateTime.utc(2026, 12, 19, 9));
+    });
+
+    test("the zone pickers list the zones' own names alone, as before", () {
+      final listed = allTimeZones();
+      for (final other in [
+        'US/Hawaii',
+        'Canada/Eastern',
+        'Europe/Amsterdam',
+        'Asia/Calcutta',
+        'Asia/Saigon',
+        'Europe/Kiev',
+      ]) {
+        expect(listed, isNot(contains(other)), reason: other);
+        expect(isTimeZone(other), isFalse, reason: other);
+        expect(ianaZoneOf(other), isNull, reason: other);
+        expect(isTimeZone(other, links: true), isTrue, reason: other);
+      }
+      for (final own in [
+        'Pacific/Honolulu',
+        'America/Toronto',
+        'Europe/Brussels',
+        'Asia/Tokyo',
+        'Asia/Kolkata',
+        'Europe/Kyiv',
+      ]) {
+        expect(listed, contains(own), reason: own);
+      }
+      expect(listed.every(isTimeZone), isTrue);
+      expect(listed.any((z) => z.startsWith('Etc/') || !z.contains('/')),
+          isFalse);
     });
 
     test('all day: the last day is the draft\'s end, and the day after it '
@@ -312,17 +434,26 @@ void main() {
     });
 
     test('nobody on it and not online, ever; the request id as the '
-        'transaction id', () {
+        'transaction id', () async {
       final requests = [
         _request(_id(0xaaaa)),
         _request(_id(0xbbbb), timeZone: 'Europe/London'),
         _request(_id(0xcccc),
             allDay: true, start: '2026-12-19', end: '2026-12-20'),
-        // Fields it never has are not read: nobody is asked.
+        // Fields it never has, in the shapes the calendars take, are not
+        // read: nobody is asked, and nothing is held online.
         {
           ..._request(_id(0xdddd)),
-          'attendees': ['someone@example.com'],
+          'attendees': [
+            {'email': 'someone@example.com', 'name': 'Someone'},
+            'other@example.com',
+          ],
           'online': true,
+          'isOnlineMeeting': true,
+          'onlineMeetingProvider': 'teamsForBusiness',
+          'conferenceData': {
+            'createRequest': {'requestId': 'x'},
+          },
         },
       ];
       for (final json in requests) {
@@ -334,10 +465,38 @@ void main() {
         expect(draft.prepared, isNull);
         expect(draft.recurrence, isNull);
         expect(draft.transactionId, json['id']);
-        final wire = GraphCalendarApi.eventJson(draft);
-        expect(wire['attendees'], isEmpty);
-        expect(wire['isOnlineMeeting'], isFalse);
-        expect(wire.containsKey('onlineMeetingProvider'), isFalse);
+
+        // What each calendar is sent.
+        final sent = <http.Request>[];
+        http.Client server(Map<String, Object?> answer, int status) =>
+            MockClient((r) async {
+              sent.add(r);
+              return http.Response(jsonEncode(answer), status);
+            });
+        await GraphCalendarApi(
+          accessToken: ({bool force = false}) async => 'token',
+          httpClient: server({'id': 'event-1'}, 201),
+        ).createEvent(draft);
+        await GoogleCalendarApi(
+          accessToken: ({bool force = false}) async => 'token',
+          httpClient: server({'id': json['id']}, 200),
+        ).createEvent(draft);
+        final posted = [
+          for (final r in sent)
+            if (r.method == 'POST') jsonDecode(r.body) as Map,
+        ];
+        expect(posted, hasLength(2), reason: 'one to each, and only one');
+        final [graph, google] = posted;
+        expect(graph['attendees'], isEmpty);
+        expect(graph['isOnlineMeeting'], isFalse);
+        expect(graph.containsKey('onlineMeetingProvider'), isFalse);
+        expect(graph['transactionId'], json['id']);
+        expect(google['attendees'], isEmpty);
+        expect(google.containsKey('conferenceData'), isFalse);
+        expect(google['id'], json['id']);
+        for (final body in posted) {
+          expect(jsonEncode(body), isNot(contains('example.com')));
+        }
       }
     });
 
@@ -446,8 +605,25 @@ void main() {
           'The calendar refused it.');
       expect(DuetMeetings.reasonFor(const CalendarUnavailable('none')),
           "That account's calendar can't take meetings from MyEmail.");
-      expect(DuetMeetings.reasonFor(ArgumentError('bad')),
+      // The calendars' own check of the meeting, and nothing else.
+      expect(
+          DuetMeetings.reasonFor(ArgumentError('Give the meeting a title.'),
+              problem: 'Give the meeting a title.'),
           'It could not be made into a meeting.');
+      expect(DuetMeetings.reasonFor(ArgumentError('bad')), isNull);
+      expect(
+          DuetMeetings.reasonFor(RangeError('Give the meeting a title.'),
+              problem: 'Give the meeting a title.'),
+          isNull,
+          reason: 'a slip in the code passes, and is given up on in a day');
+      expect(DuetMeetings.reasonFor(RangeError.index(3, [1])), isNull);
+      // Graph's 408 and 409 pass; its other refusals do not.
+      expect(DuetMeetings.reasonFor(const CalendarNotTaken('x', status: 408)),
+          isNull);
+      expect(DuetMeetings.reasonFor(const CalendarNotTaken('x', status: 409)),
+          isNull);
+      expect(DuetMeetings.reasonFor(const CalendarNotTaken('x', status: 400)),
+          'The calendar refused it.');
       // Passing: no connection, a server in trouble, a throttle, a sign-in.
       expect(
           DuetMeetings.reasonFor(
@@ -468,6 +644,47 @@ void main() {
           isNull);
       expect(DuetMeetings.reasonFor(StateError('?')), isNull);
     });
+
+    test("Graph's own answers, as a pass takes them", () async {
+      final draft = duetMeetingDraft(_read(_request(_id(1))),
+          accountId: 'h', deviceZone: 'Asia/Jerusalem');
+      Future<Object> answer(int status) async {
+        final api = GraphCalendarApi(
+          accessToken: ({bool force = false}) async => 'token',
+          httpClient: MockClient((r) async => http.Response(
+                jsonEncode({
+                  'error': {'code': 'Something', 'message': 'server words'},
+                }),
+                status,
+                headers: {'retry-after': '1'},
+              )),
+          sleep: (_) async {},
+        );
+        try {
+          await api.createEvent(draft);
+        } catch (e) {
+          return e;
+        }
+        fail('HTTP $status made a meeting');
+      }
+
+      final throttled = await answer(429);
+      expect(throttled,
+          isA<CalendarNotTaken>().having((e) => e.throttled, 'throttled', true));
+      expect(DuetMeetings.reasonFor(throttled), isNull);
+      expect(DuetMeetings.reasonFor(await answer(408)), isNull);
+      expect(DuetMeetings.reasonFor(await answer(409)), isNull);
+      expect(DuetMeetings.reasonFor(await answer(503)), isNull);
+      final consent = await answer(403);
+      expect(consent, isA<NeedsSignIn>());
+      expect(DuetMeetings.reasonFor(consent), isNull);
+      final refused = await answer(400);
+      expect(DuetMeetings.reasonFor(refused), 'The calendar refused it.');
+      expect(DuetMeetings.causeOf(throttled), 'the calendar was busy');
+      expect(DuetMeetings.causeOf(consent), 'the account needed Sign in again');
+      expect(DuetMeetings.causeOf(await answer(503)),
+          "the calendar couldn't be reached");
+    });
   });
 
   group('a pass', () {
@@ -479,13 +696,17 @@ void main() {
     late List<http.Request> sent;
     late List<Map<String, Object?>> waiting;
     late int takeStatus;
+    late int reportStatus;
     late DateTime now;
     late String here;
 
+    /// The connector: [takeStatus] and [reportStatus] its answers, 0 for
+    /// none at all.
     MockClient connector() => MockClient((request) async {
           sent.add(request);
           final body = jsonDecode(request.body) as Map;
           if (body['action'] == 'take') {
+            if (takeStatus == 0) throw http.ClientException('no answer');
             if (takeStatus != 200) {
               return http.Response('{"error":"busy"}', takeStatus);
             }
@@ -493,7 +714,9 @@ void main() {
             waiting.clear();
             return http.Response(jsonEncode({'requests': out}), 200);
           }
-          return http.Response(jsonEncode({'ok': true, 'unknown': []}), 200);
+          if (reportStatus == 0) throw http.ClientException('no answer');
+          return http.Response(
+              jsonEncode({'ok': true, 'unknown': []}), reportStatus);
         });
 
     DuetMeetings meetings() => DuetMeetings(
@@ -538,11 +761,11 @@ void main() {
       sent = [];
       waiting = [];
       takeStatus = 200;
+      reportStatus = 200;
       now = DateTime(2026, 12, 13, 9);
       // The phone's zone as the app kept it: one on this machine's clock,
       // so what a test says of the local day holds wherever it runs.
-      here = allTimeZones()
-          .firstWhere((z) => DuetMeetings.zoneHasOffsetNow(z, now));
+      here = allTimeZones().firstWhere((z) => DuetMeetings.zoneFits(z, now));
       await ui.writeString(UiStateKeys.deviceZone, here);
     });
 
@@ -651,8 +874,8 @@ void main() {
     test('the background uses the zone the app kept, while it is still '
         "the phone's", () async {
       await switchOn();
-      final elsewhere = allTimeZones()
-          .firstWhere((z) => !DuetMeetings.zoneHasOffsetNow(z, now));
+      final elsewhere =
+          allTimeZones().firstWhere((z) => !DuetMeetings.zoneFits(z, now));
 
       waiting.add(_request(_id(1)));
       await meetings().run();
@@ -773,42 +996,51 @@ void main() {
     });
 
     test('a sign-in to redo: not reported, and Ron told once for each '
-        'request', () async {
+        'request, in one notice for the account', () async {
       await switchOn();
-      // One told of three days ago: long gone from the connector.
+      // One seen three days ago: long gone from the connector.
       await ui.writeString(
-        UiStateKeys.duetMeetingsTold,
+        UiStateKeys.duetMeetingsSeen,
         jsonEncode({
-          _id(9): now.subtract(const Duration(days: 3)).toIso8601String(),
+          _id(9): {
+            'first': now.subtract(const Duration(days: 3)).toIso8601String(),
+            'told': true,
+          },
         }),
       );
       engine.failing['Dentist'] = const SignInNeedsConsent('consent');
       // Graph's 403, an administrator's consent missing.
       engine.failing['Review'] = const AuthenticationFailed(
           "Microsoft would not let the app use this account's calendar.");
-      waiting.addAll([_request(_id(1)), _request(_id(2), title: 'Review')]);
+      waiting.add(_request(_id(1)));
       final first = await meetings().run();
-      expect(first.left, 2);
+      expect(first.left, 1);
       expect(bodies('report'), isEmpty);
-      expect(notifier.notices.map((n) => (n.id, n.title, n.body, n.payload)), [
-        (
-          DuetMeetings.noticeId(_id(1)),
-          "Duet's meeting is waiting",
-          'Hadco needs Sign in again',
-          passwordPayload(hadco.id),
-        ),
-        (
-          DuetMeetings.noticeId(_id(2)),
-          "Duet's meeting is waiting",
-          'Hadco needs Sign in again',
-          passwordPayload(hadco.id),
-        ),
-      ]);
-      final told = (jsonDecode(ui.readString(UiStateKeys.duetMeetingsTold)!)
-              as Map)
-          .keys;
-      expect(told, unorderedEquals([_id(1), _id(2)]),
+      const waitingNotice = (
+        title: "Duet's meetings are waiting",
+        body: 'Hadco needs Sign in again',
+      );
+      (int, String, String, String) told(_Notice n) =>
+          (n.id, n.title, n.body, n.payload);
+      final said = (
+        DuetMeetings.waitingNoticeId(hadco.id),
+        waitingNotice.title,
+        waitingNotice.body,
+        passwordPayload(hadco.id),
+      );
+      expect(notifier.notices.map(told), [said]);
+      expect(notifier.notices.single.colour, hadco.colorValue);
+
+      // Another for the same account: said again, in the first one's place.
+      now = now.add(const Duration(minutes: 6));
+      waiting.addAll([_request(_id(1)), _request(_id(2), title: 'Review')]);
+      expect((await meetings().run()).left, 2);
+      expect(notifier.notices.map(told), [said, said]);
+      final seen =
+          jsonDecode(ui.readString(UiStateKeys.duetMeetingsSeen)!) as Map;
+      expect(seen.keys, unorderedEquals([_id(1), _id(2)]),
           reason: 'the old one pruned');
+      expect(seen.values.every((s) => (s as Map)['told'] == true), isTrue);
 
       // Handed out again once the lease is up, and still waiting: not said
       // again.
@@ -817,13 +1049,349 @@ void main() {
       expect((await meetings().run()).left, 2);
       expect(notifier.notices, hasLength(2));
 
-      // Signed in again: added, and that word takes the waiting one's place.
+      // Signed in again: added, and said.
       engine.failing.clear();
       now = now.add(const Duration(minutes: 11));
       waiting.add(_request(_id(1)));
       expect((await meetings().run()).added, 1);
       expect(notifier.notices.last.title, DuetMeetings.addedTitle);
-      expect(notifier.notices.last.id, notifier.notices.first.id);
+      expect(notifier.notices.last.id, DuetMeetings.noticeId(_id(1)));
+    });
+
+    test('a zone the app is given by another name: the one MyEmail knows, '
+        'kept', () async {
+      // Asked of the database by this name, it stopped the pass (#review).
+      await switchOn();
+      waiting.addAll([
+        _request(_id(1), title: 'Named', timeZone: 'Asia/Jerusalem'),
+        _request(_id(2), title: 'Own'),
+        _request(_id(3), title: 'After'),
+      ]);
+      final result = await meetings().run(zone: 'GMT');
+      expect(result.added, 3);
+      expect(ui.readString(UiStateKeys.deviceZone), 'UTC');
+      expect(engine.meetings.map((m) => m.timeZone), ['UTC', 'UTC', 'UTC']);
+    });
+
+    for (final given in ['GMT+03:00', 'Bogus/Zone', '']) {
+      test('a zone name the app is given that MyEmail does not know '
+          '("$given"): the one kept, as in the background', () async {
+        await switchOn();
+        waiting.addAll([
+          _request(_id(1), title: 'Named', timeZone: 'Asia/Jerusalem'),
+          _request(_id(2), title: 'Own'),
+          _request(_id(3),
+              title: 'Day', allDay: true, start: '2026-12-19',
+              end: '2026-12-19'),
+        ]);
+        final result = await meetings().run(zone: given);
+        expect(result.added, 3);
+        expect(ui.readString(UiStateKeys.deviceZone), here);
+        expect(engine.meetings.map((m) => m.title), ['Named', 'Own', 'Day']);
+        expect(engine.meetings[1].timeZone, here);
+        expect(engine.meetings[2].timeZone, here);
+      });
+    }
+
+    test('one that goes wrong in a way not foreseen is left, and the rest '
+        'are still added', () async {
+      await switchOn();
+      engine.failing['Odd'] = StateError('a slip');
+      waiting.addAll([
+        _request(_id(1), title: 'Before'),
+        _request(_id(2), title: 'Odd'),
+        _request(_id(3), title: 'After'),
+      ]);
+      final result = await meetings().run();
+      expect((result.added, result.failed, result.left), (2, 0, 1));
+      expect(engine.meetings.map((m) => m.title), ['Before', 'After']);
+      expect(reported().map((r) => r['id']), [_id(1), _id(3)]);
+    });
+
+    test("the phone's own zone named: no zone said after the times; "
+        'another: the instants in UTC, and its name after them', () async {
+      await switchOn();
+      waiting.addAll([
+        _request(_id(1), title: 'Own', timeZone: 'Asia/Jerusalem'),
+        _request(_id(2), title: 'Rome', timeZone: 'Europe/Rome'),
+      ]);
+      await meetings().run(zone: 'Asia/Jerusalem');
+      final [own, rome] = engine.meetings;
+      expect((own.start, own.timeZone),
+          (DateTime(2026, 12, 19, 10), 'Asia/Jerusalem'));
+      expect((rome.start, rome.timeZone), (DateTime.utc(2026, 12, 19, 9), 'UTC'));
+      expect(reported().map((r) => r['when']), [
+        'Sat 19 Dec 2026, 10:00–10:30',
+        'Sat 19 Dec 2026, 10:00–10:30 (Europe/Rome)',
+      ]);
+      expect(notifier.notices.map((n) => n.body), [
+        'Own · Sat 19 Dec 2026, 10:00–10:30',
+        'Rome · Sat 19 Dec 2026, 10:00–10:30 (Europe/Rome)',
+      ]);
+    });
+
+    test("in the background, the zone kept is tried at each meeting's own "
+        'time, not only now', () async {
+      await switchOn();
+      // A zone with this machine's offset now, in December, and another
+      // in July.
+      final july = DateTime(2027, 7, 15, 10);
+      final winterOnly = allTimeZones().firstWhere(
+          (z) => DuetMeetings.zoneFits(z, now) && !DuetMeetings.zoneFits(z, july),
+          orElse: () => '');
+      if (winterOnly.isEmpty) {
+        markTestSkipped("no zone shares this machine's winter alone");
+        return;
+      }
+      await ui.writeString(UiStateKeys.deviceZone, winterOnly);
+      waiting.addAll([
+        _request(_id(1), title: 'Winter'),
+        _request(_id(2),
+            title: 'Summer', start: '2027-07-15T10:00', end: '2027-07-15T10:30'),
+        _request(_id(3),
+            title: 'Summer day', allDay: true, start: '2027-07-15',
+            end: '2027-07-15'),
+      ]);
+      final result = await meetings().run();
+      expect(engine.meetings.map((m) => (m.title, m.timeZone)), [
+        ('Winter', winterOnly),
+        // The phone's own clock then, sent as UTC.
+        ('Summer', null),
+      ]);
+      expect(engine.meetings[1].asSent.start, july.toUtc());
+      expect(result.left, 1, reason: 'a whole day waits for the app');
+
+      // The app in front says the phone's zone: tried no more.
+      now = now.add(const Duration(minutes: 6));
+      waiting.add(_request(_id(3),
+          title: 'Summer day', allDay: true, start: '2027-07-15',
+          end: '2027-07-15'));
+      expect((await meetings().run(zone: winterOnly)).added, 1);
+    });
+
+    test('held back for a day by what passes: reported failed, with why',
+        () async {
+      await switchOn();
+      await ui.writeString(UiStateKeys.deviceZone, null);
+      engine.failing['Offline'] =
+          const ConnectionFailed('Could not reach Microsoft.');
+      engine.failing['Sign in'] = const SignInNeedsConsent('consent');
+      List<Map<String, Object?>> asked() => [
+            _request(_id(1), title: 'Offline'),
+            _request(_id(2), title: 'Sign in'),
+            _request(_id(3),
+                title: 'Day', allDay: true, start: '2026-12-19',
+                end: '2026-12-19'),
+          ];
+      final first = now;
+      waiting.addAll(asked());
+      expect((await meetings().run()).left, 3);
+
+      now = first.add(const Duration(hours: 19, minutes: 50));
+      waiting.addAll(asked());
+      expect((await meetings().run()).left, 3);
+      expect(bodies('report'), isEmpty);
+
+      now = first.add(DuetMeetings.giveUpAfter);
+      waiting.addAll(asked());
+      final last = await meetings().run();
+      expect((last.failed, last.left), (3, 0));
+      expect(reported(), [
+        {
+          'id': _id(1),
+          'state': 'failed',
+          'reason': "MyEmail couldn't add it for a day: the calendar "
+              "couldn't be reached.",
+        },
+        {
+          'id': _id(2),
+          'state': 'failed',
+          'reason': "MyEmail couldn't add it for a day: the account needed "
+              'Sign in again.',
+        },
+        {
+          'id': _id(3),
+          'state': 'failed',
+          'reason': "MyEmail couldn't add it for a day: the phone's time "
+              "zone wasn't known.",
+        },
+      ]);
+      expect(
+          notifier.notices
+              .where((n) => n.title == DuetMeetings.failedTitle)
+              .map((n) => n.body),
+          [
+            "Offline: MyEmail couldn't add it for a day: the calendar "
+                "couldn't be reached.",
+            "Sign in: MyEmail couldn't add it for a day: the account needed "
+                'Sign in again.',
+            "Day: MyEmail couldn't add it for a day: the phone's time zone "
+                "wasn't known.",
+          ]);
+    });
+
+    test('added before and its report lost: reported again from what was '
+        'kept, neither made nor told again', () async {
+      await switchOn();
+      reportStatus = 503;
+      waiting.add(_request(_id(1)));
+      final first = await meetings().run();
+      expect((first.added, first.made), (1, true));
+      expect(engine.meetings, hasLength(1));
+      expect(notifier.notices, hasLength(1));
+
+      // Handed out again: once the lease is up, or at once to the device
+      // whose take was answered but not heard.
+      reportStatus = 0;
+      now = now.add(const Duration(minutes: 6));
+      waiting.add(_request(_id(1)));
+      final second = await meetings().run();
+      expect((second.ran, second.added, second.made), (true, 1, false));
+
+      reportStatus = 200;
+      now = now.add(const Duration(minutes: 6));
+      waiting.add(_request(_id(1)));
+      final third = await meetings().run();
+      expect((third.added, third.made), (1, false));
+      expect(engine.meetings, hasLength(1), reason: 'the calendar not asked');
+      expect(notifier.notices, hasLength(1), reason: 'nothing said again');
+      expect(reported(), [
+        for (var i = 0; i < 3; i++)
+          {
+            'id': _id(1),
+            'state': 'added',
+            'when': 'Sat 19 Dec 2026, 10:00–10:30',
+          },
+      ]);
+
+      // Kept two days, then pruned as the record is next written.
+      now = now.add(const Duration(days: 2, minutes: 1));
+      waiting.add(_request(_id(2)));
+      await meetings().run();
+      final seen =
+          jsonDecode(ui.readString(UiStateKeys.duetMeetingsSeen)!) as Map;
+      expect(seen.keys, [_id(2)]);
+    });
+
+    test('out of time: what is left of the batch is left for the next '
+        'pass', () async {
+      await switchOn();
+      // Each meeting takes three minutes to make.
+      engine.onCreate = () => now = now.add(const Duration(minutes: 3));
+      waiting.addAll([
+        for (var i = 1; i <= 5; i++) _request(_id(i), title: 'M$i'),
+      ]);
+      final result = await meetings().run();
+      expect((result.took, result.added, result.left), (5, 3, 2));
+      expect(engine.meetings.map((m) => m.title), ['M1', 'M2', 'M3']);
+      expect(reported().map((r) => r['id']), [_id(1), _id(2), _id(3)]);
+    });
+
+    test('one pass at a time in an isolate', () async {
+      await switchOn();
+      final hold = Completer<void>();
+      final slow = DuetMeetings(
+        engine: engine,
+        ui: ui,
+        secrets: secrets,
+        notifier: notifier,
+        client: MockClient((request) async {
+          await hold.future;
+          return http.Response(jsonEncode({'requests': []}), 200);
+        }),
+        clock: () => now,
+      );
+      final going = slow.run(force: true);
+      await pumpEventQueue();
+      expect((await meetings().run(force: true)).ran, isFalse);
+      expect(sent, isEmpty);
+      hold.complete();
+      expect((await going).ran, isTrue);
+      expect((await meetings().run(force: true)).ran, isTrue,
+          reason: 'free again once it is done');
+    });
+
+    test('what the Duet screen is told of the last ask', () async {
+      await switchOn();
+      DuetMeetingsStatus? status() =>
+          DuetMeetingsStatus.from(ui.readString(UiStateKeys.duetMeetingsStatus));
+
+      takeStatus = 401;
+      await meetings().run();
+      expect((status()?.heard, status()?.at, status()?.added),
+          ('key', now, null));
+
+      takeStatus = 0;
+      now = now.add(const Duration(minutes: 6));
+      await meetings().run();
+      expect((status()?.heard, status()?.at), ('silent', now));
+
+      takeStatus = 200;
+      waiting.add(_request(_id(1)));
+      now = now.add(const Duration(minutes: 6));
+      final added = now;
+      await meetings().run();
+      expect((status()?.heard, status()?.added), ('ok', added));
+
+      // Nothing new: nothing written.
+      now = now.add(const Duration(minutes: 6));
+      await meetings().run();
+      expect(status()?.at, added);
+
+      takeStatus = 503;
+      now = now.add(const Duration(minutes: 6));
+      await meetings().run();
+      expect((status()?.heard, status()?.at, status()?.added),
+          ('silent', now, added));
+    });
+
+    test('the last ask, as the app and the worker each see it through '
+        'their own copy of the settings', () async {
+      SharedPreferencesAsyncPlatform.instance =
+          InMemorySharedPreferencesAsync.empty();
+      Future<UiStateStore> copy() async => PrefsUiStateStore(
+            await SharedPreferencesWithCache.create(
+              cacheOptions: const SharedPreferencesWithCacheOptions(),
+            ),
+          );
+      final app = await copy();
+      final worker = await copy();
+      await app.writeString(
+        UiStateKeys.duet,
+        DuetSettings(
+          enabled: true,
+          server: 'https://connector.example',
+          meetingsAccountId: hadco.id,
+        ).toJson(),
+      );
+      await secrets.writeSecret(DuetUploader.keyName, _key);
+      DuetMeetings on(UiStateStore store) => DuetMeetings(
+            engine: engine,
+            ui: store,
+            secrets: secrets,
+            notifier: notifier,
+            client: connector(),
+            clock: () => now,
+          );
+
+      reportStatus = 0;
+      waiting.add(_request(_id(1)));
+      expect((await on(app).run(zone: here)).made, isTrue);
+
+      // The worker's copy was read before the app asked.
+      now = now.add(const Duration(minutes: 2));
+      expect((await on(worker).run()).ran, isFalse);
+      expect(bodies('take'), hasLength(1));
+
+      // Its time come, it is handed the same request: what the app added
+      // is reported again, not made again.
+      reportStatus = 200;
+      now = now.add(const Duration(minutes: 4));
+      waiting.add(_request(_id(1)));
+      final later = await on(worker).run();
+      expect((later.ran, later.added, later.made), (true, 1, false));
+      expect(engine.meetings, hasLength(1));
+      expect(await worker.readFresh(UiStateKeys.deviceZone), here);
     });
 
     test('only what passes: no report at all', () async {
@@ -937,6 +1505,13 @@ void main() {
       waiting.addAll([_request(_id(1)), _request(_id(2), title: 'Lunch')]);
       await pass();
       expect(readAgain, [hadco.id], reason: 'once, for the account');
+
+      // Only reported again: nothing new to read.
+      now = now.add(const Duration(minutes: 6));
+      waiting.add(_request(_id(1)));
+      await pass();
+      expect(readAgain, [hadco.id]);
+      expect(reported().last['state'], 'added');
     });
 
     test("in the background: the account's calendar read again, and the "
@@ -1034,6 +1609,137 @@ void main() {
       await tester.tap(find.text('None').last);
       await tester.pumpAndSettle();
       expect(c.read(duetSettingsProvider).meetingsAccountId, isNull);
+    });
+
+    for (final (heard, said, ok) in [
+      ('key', 'The connector refused the upload key · ', false),
+      ('silent', "The connector didn't answer · ", false),
+      ('ok', 'Last meeting added · ', true),
+    ]) {
+      testWidgets('under Meetings from Duet, one line of the last ask: '
+          '$heard', (tester) async {
+        tester.view.physicalSize = const Size(1000, 1600);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final engine = SampleMailEngine();
+        final hadco = (await tester.runAsync(() => _hadcoOn(engine)))!;
+        final ui = MemoryUiStateStore();
+        await ui.writeString(
+          UiStateKeys.duet,
+          DuetSettings(enabled: true, meetingsAccountId: hadco.id).toJson(),
+        );
+        final at = DateTime(2026, 12, 13, 9, 5);
+        await ui.writeString(
+          UiStateKeys.duetMeetingsStatus,
+          jsonEncode({
+            'heard': heard,
+            'at': at.toIso8601String(),
+            if (heard == 'ok') 'added': at.toIso8601String(),
+          }),
+        );
+        final secrets = MemoryCredentialStore();
+        await secrets.writeSecret(DuetUploader.keyName, _key);
+        final c = ProviderContainer(overrides: [
+          uiStateStoreProvider.overrideWithValue(ui),
+          credentialStoreProvider.overrideWithValue(secrets),
+          mailEngineProvider.overrideWithValue(engine),
+        ]);
+        addTearDown(c.dispose);
+        await tester.pumpWidget(UncontrolledProviderScope(
+          container: c,
+          child: const MaterialApp(home: DuetScreen()),
+        ));
+        await tester.pumpAndSettle();
+
+        final line = find.byKey(const ValueKey('duet-meetings-status'));
+        await tester.ensureVisible(line);
+        final text = tester.widget<Text>(line);
+        expect(text.data, startsWith(said));
+        expect(text.data, contains('9:05'));
+        final theme = Theme.of(tester.element(line));
+        expect(text.style?.color == theme.colorScheme.error, !ok);
+
+        // None named: nothing said of it.
+        c.read(duetSettingsProvider.notifier).setMeetingsAccount(null);
+        await tester.pumpAndSettle();
+        expect(line, findsNothing);
+      });
+    }
+
+    testWidgets('the Settings row says meetings are on with no Inbox sent',
+        (tester) async {
+      tester.view.physicalSize = const Size(800, 2000);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final ui = MemoryUiStateStore();
+      final c = ProviderContainer(overrides: [
+        uiStateStoreProvider.overrideWithValue(ui),
+        mailEngineProvider.overrideWithValue(SampleMailEngine()),
+      ]);
+      addTearDown(c.dispose);
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: c,
+        child: const MaterialApp(home: SettingsScreen()),
+      ));
+      await tester.pumpAndSettle();
+      Finder subtitle(String text) => find.descendant(
+            of: find.ancestor(
+              of: find.text('Claude (Duet)'),
+              matching: find.byType(ListTile),
+            ),
+            matching: find.text(text),
+          );
+      expect(subtitle('Off'), findsOneWidget);
+
+      final duet = c.read(duetSettingsProvider.notifier);
+      duet.setEnabled(true);
+      await tester.pumpAndSettle();
+      expect(subtitle('Off'), findsOneWidget, reason: 'nothing on yet');
+
+      duet.setMeetingsAccount('acct-side');
+      await tester.pumpAndSettle();
+      expect(subtitle('Meetings from Duet'), findsOneWidget);
+
+      duet.setSent('acct-personal', true, address: 'personal@example.com');
+      await tester.pumpAndSettle();
+      expect(
+          subtitle('One Inbox sent to your connector, and meetings from '
+              'Duet'),
+          findsOneWidget);
+
+      duet.setMeetingsAccount(null);
+      await tester.pumpAndSettle();
+      expect(subtitle('One Inbox sent to your connector'), findsOneWidget);
+
+      duet.setEnabled(false);
+      await tester.pumpAndSettle();
+      expect(subtitle('Off'), findsOneWidget);
+    });
+  });
+
+  group('where the passes are', () {
+    // Each a call that, left out, no test of the pass itself would miss.
+    test("the worker's passes, live and one-off, each take Duet's meetings "
+        'after the upload', () {
+      final worker =
+          File('lib/data/sync/background_worker.dart').readAsStringSync();
+      final steps = RegExp(r"stepAfterMail\(\s*'duet upload',[\s\S]*?"
+              r"stepAfterMail\(\s*'duet meetings',\s*takeDuetMeetingsIfDue\(")
+          .allMatches(worker);
+      expect(steps, hasLength(2));
+    });
+
+    test("the app takes Duet's meetings wherever it sends to Duet", () {
+      final shell = File('lib/ui/shell/app_shell.dart').readAsStringSync();
+      expect(
+          RegExp(r'unawaited\(_sendToDuet\(\)\);\s*'
+                  r'unawaited\(_takeDuetMeetings\(\)\);')
+              .allMatches(shell),
+          hasLength(2));
+      expect('unawaited(_sendToDuet())'.allMatches(shell), hasLength(2));
+      expect(shell, contains('await takeDuetMeetingsIfDue('));
     });
   });
 }

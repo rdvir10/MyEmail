@@ -149,10 +149,15 @@ class SettingsScreen extends ConsumerWidget {
             icon: Icons.auto_awesome_outlined,
             title: 'Claude (Duet)',
             subtitle: switch (ref.watch(duetSettingsProvider)) {
-              final d when !d.enabled || d.accounts.isEmpty => 'Off',
+              final d when !d.enabled => 'Off',
+              // Meetings from Duet are on with no Inbox sent.
+              final d when d.accounts.isEmpty =>
+                d.meetingsAccountId == null ? 'Off' : 'Meetings from Duet',
               final d when d.accounts.length == 1 =>
-                'One Inbox sent to your connector',
-              final d => '${d.accounts.length} Inboxes sent to your connector',
+                'One Inbox sent to your connector'
+                    '${d.meetingsAccountId == null ? '' : ', and meetings from Duet'}',
+              final d => '${d.accounts.length} Inboxes sent to your connector'
+                  '${d.meetingsAccountId == null ? '' : ', and meetings from Duet'}',
             },
             onTap: () => _open(context, const DuetScreen()),
           ),

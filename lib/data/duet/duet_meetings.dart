@@ -22,14 +22,17 @@ import '../ui_state_store.dart';
 import 'duet_uploader.dart' show DuetUploader;
 
 /// What one pass did: [ran] false where it was off or not due; how many
-/// requests it [took], [added] and reported [failed], and how many it
-/// [left] for a later pass; and the account they went to.
+/// requests it [took], reported [added] (those it added on a pass before
+/// too, their report lost) and reported [failed], and how many it [left]
+/// for a later pass; whether it [made] a meeting itself; and the account
+/// they went to.
 typedef DuetMeetingsResult = ({
   bool ran,
   int took,
   int added,
   int failed,
   int left,
+  bool made,
   String? accountId,
 });
 
@@ -134,8 +137,14 @@ class DuetMeetingNotYet implements Exception {
 /// throttle, a sign-in to redo) is not reported at all: the connector hands
 /// it out again once this device's ten minutes with it are up, and the
 /// request's id, given as the calendar's transaction id, has a second try
-/// answered with the event the first made. Ron is told of each added, and
-/// each failed, and once of each held up for a sign-in to redo.
+/// answered with the event the first made. One held back like that for
+/// [giveUpAfter] is reported failed after all, with why. Ron is told of
+/// each added, and each failed, and once of each held up for a sign-in to
+/// redo.
+///
+/// What this device added is kept ([keptFor]), so one handed out again
+/// after its report was lost is reported again without going near the
+/// calendar, and Ron is not told twice.
 class DuetMeetings {
   DuetMeetings({
     required this.engine,
@@ -162,11 +171,25 @@ class DuetMeetings {
   /// out, and all reported in one call.
   static const perTake = 10;
 
+  /// How long after the take the requests taken are worked on: the rest
+  /// are left, well before the connector's ten minutes with them are up
+  /// and it hands them out again.
+  static const handleFor = Duration(minutes: 8);
+
+  /// How long a request may be held back by what passes before it is
+  /// reported failed: before the connector's day is up and it expires.
+  static const giveUpAfter = Duration(hours: 20);
+
+  /// How long what became of a request is kept on the device: longer than
+  /// the connector hands one out, a day from when it was asked for.
+  static const keptFor = Duration(days: 2);
+
   /// The last line of every meeting's notes.
   static const closingLine = 'Added by Claude (Duet) through MyEmail.';
 
-  /// The reason for a meeting whose end had passed.
+  /// The reasons of MyEmail's own.
   static const timePassed = 'Its time had passed when MyEmail got it.';
+  static const notAMeeting = 'It could not be made into a meeting.';
 
   /// What the connector keeps of a reason, and of when one went.
   static const reasonChars = 300;
@@ -175,12 +198,7 @@ class DuetMeetings {
   /// The notices' titles.
   static const addedTitle = 'Duet added a meeting';
   static const failedTitle = "Duet's meeting wasn't added";
-  static const waitingTitle = "Duet's meeting is waiting";
-
-  /// How long a request told of as waiting for a sign-in is remembered:
-  /// longer than the connector hands one out, a day from when it was
-  /// asked for.
-  static const toldFor = Duration(days: 2);
+  static const waitingTitle = "Duet's meetings are waiting";
 
   static const DuetMeetingsResult _notRun = (
     ran: false,
@@ -188,15 +206,31 @@ class DuetMeetings {
     added: 0,
     failed: 0,
     left: 0,
+    made: false,
     accountId: null,
   );
 
+  /// The pass going in this isolate, if one is: the app's coming to the
+  /// front and its own checks, or the worker's passes, may ask while one
+  /// is part way through.
+  static Future<DuetMeetingsResult>? _running;
+
   /// Take what is waiting and add it, if switched on and [every] has
-  /// passed since the last time (or [force]). [zone] is the phone's zone by
-  /// its IANA name, where the caller could ask (the app): kept for the
-  /// background, which cannot, and uses the one kept while it still has
-  /// the phone's offset. Never throws.
-  Future<DuetMeetingsResult> run({String? zone, bool force = false}) async {
+  /// passed since the last time (or [force]), and no pass is going here
+  /// already. [zone] is the phone's zone by its name, where the caller
+  /// could ask (the app): kept for the background, which cannot, and uses
+  /// the one kept while it has the phone's offsets. Never throws.
+  Future<DuetMeetingsResult> run({String? zone, bool force = false}) {
+    if (_running != null) {
+      debugPrint('[myemail] duet meetings: a pass is going already');
+      return Future.value(_notRun);
+    }
+    final going = _guarded(zone, force);
+    _running = going;
+    return going.whenComplete(() => _running = null);
+  }
+
+  Future<DuetMeetingsResult> _guarded(String? zone, bool force) async {
     try {
       return await _run(zone: zone, force: force);
     } catch (e) {
@@ -231,21 +265,52 @@ class DuetMeetings {
     }
     await ui.writeString(UiStateKeys.duetMeetingsLastRun, now.toIso8601String());
 
-    final deviceZone = await _zone(zone, now);
+    final phone = await _zone(zone, now);
     final device = await _device();
     final use24h = await _readNow(UiStateKeys.clock24h) != 'false';
     final base = settings.server.replaceAll(RegExp(r'/+$'), '');
 
     final client = _given ?? http.Client();
     var took = 0, added = 0, failed = 0;
+    var made = false;
+    String? heard;
     final results = <Map<String, Object?>>[];
+    final seen = await _readSeen();
     try {
-      final requests = await _take(client, base, key, device);
+      final takenAt = _clock();
+      final taken = await _take(client, base, key, device);
+      heard = taken.heard;
+      final requests = taken.requests;
       took = requests.length;
+      // Each one's first sight kept before anything is tried.
+      if (requests.any((r) => !seen.containsKey(r.id))) {
+        for (final r in requests) {
+          seen.putIfAbsent(r.id, () => _Seen(now));
+        }
+        await _keepSeen(seen, now);
+      }
       for (final request in requests) {
+        if (_clock().difference(takenAt) >= handleFor) {
+          debugPrint('[myemail] duet meetings: out of time; '
+              'the rest left for later');
+          break;
+        }
+        final record = seen.putIfAbsent(request.id, () => _Seen(now));
+        // Added here before, and its report lost: reported again, and
+        // neither made nor told again.
+        if (record.added != null) {
+          added++;
+          results.add({
+            'id': request.id,
+            'state': 'added',
+            'when': _cut(record.when ?? '', whenChars),
+          });
+          continue;
+        }
         final title =
             request.title.trim().isEmpty ? '(No title)' : request.title.trim();
-        Future<void> refused(String reason, {DateTime? day}) async {
+        DateTime? day;
+        Future<void> refused(String reason) async {
           failed++;
           results.add({
             'id': request.id,
@@ -253,82 +318,121 @@ class DuetMeetings {
             'reason': _cut(reason, reasonChars),
           });
           await _notice(
-            request.id,
+            noticeId(request.id),
             failedTitle,
             '$title: $reason',
-            day: day ?? now,
+            payload: calendarDayPayload(day ?? now),
             colour: account.colorValue,
           );
         }
 
-        final MeetingDraft draft;
-        try {
-          draft = duetMeetingDraft(
-            request,
-            accountId: account.id,
-            deviceZone: deviceZone,
-          );
-        } on DuetMeetingRefused catch (e) {
-          await refused(e.reason);
-          continue;
-        } on DuetMeetingNotYet {
-          // Left for the app in front, which knows the zone.
-          debugPrint('[myemail] duet meetings: one left for later: '
-              'the zone is not known');
-          continue;
-        }
-        // Never a zone after a whole day: it is the phone's own.
-        final named = !draft.allDay && request.timeZone != null
-            ? draft.timeZone
-            : null;
-        final day = phoneDayOf(draft);
-        if (!endOf(draft).isAfter(now)) {
-          await refused(timePassed, day: day);
-          continue;
-        }
-        try {
-          await engine.createMeeting(draft);
-        } catch (e) {
-          final reason = reasonFor(e);
-          if (reason == null) {
-            // Not reported: tried again once the connector hands it out
-            // again.
-            debugPrint('[myemail] duet meetings: one left for later: '
-                '${e.runtimeType}');
-            // A sign-in to redo does not pass by itself: Ron is told,
-            // once for each request.
-            if (e is NeedsSignIn) await _tellWaiting(request.id, account, now);
-          } else {
-            await refused(reason, day: day);
+        // Held back by what passes: left for a later pass, unless it has
+        // been held back since it was first seen [giveUpAfter] ago.
+        Future<void> held(String cause, {bool signIn = false}) async {
+          if (now.difference(record.first) >= giveUpAfter) {
+            await refused("MyEmail couldn't add it for a day: $cause.");
+            return;
           }
-          continue;
+          debugPrint('[myemail] duet meetings: one left for later: $cause');
+          if (signIn) await _tellWaiting(record, account, seen, now);
         }
-        added++;
-        final when = whenOf(draft, named: named, use24h: use24h);
-        results.add({
-          'id': request.id,
-          'state': 'added',
-          'when': _cut(when, whenChars),
-        });
-        await _notice(
-          request.id,
-          addedTitle,
-          '${draft.title} · $when',
-          day: day,
-          colour: account.colorValue,
-        );
+
+        try {
+          // The zone kept by the app, only where it has the phone's offset
+          // at this meeting's own time too: a phone taken to a zone with
+          // another summer since is not read on the old one's clock.
+          var here = phone.zone;
+          if (here != null && phone.kept && !_keptFits(here, request)) {
+            here = null;
+          }
+          final MeetingDraft draft;
+          try {
+            draft = duetMeetingDraft(
+              request,
+              accountId: account.id,
+              deviceZone: here,
+            );
+          } on DuetMeetingRefused catch (e) {
+            await refused(e.reason);
+            continue;
+          } on DuetMeetingNotYet {
+            // Left for the app in front, which knows the zone.
+            await held("the phone's time zone wasn't known");
+            continue;
+          }
+          // The zone a timed one named, said after its times where it is
+          // not the phone's own; never one after a whole day.
+          final there = draft.allDay || request.timeZone == null
+              ? null
+              : knownZone(request.timeZone!);
+          final named = there != null && there != here ? there : null;
+          day = phoneDayOf(draft);
+          if (!endOf(draft).isAfter(now)) {
+            await refused(timePassed);
+            continue;
+          }
+          // The calendars' own check, made here so that what they throw
+          // for it is never mistaken for anything else.
+          if (draft.problem != null) {
+            await refused(notAMeeting);
+            continue;
+          }
+          final when = whenOf(draft, named: named, use24h: use24h);
+          try {
+            await engine.createMeeting(draft);
+          } catch (e) {
+            final reason = reasonFor(e, problem: draft.problem);
+            if (reason != null) {
+              await refused(reason);
+            } else {
+              // A sign-in to redo does not pass by itself: Ron is told.
+              await held(causeOf(e), signIn: e is NeedsSignIn);
+            }
+            continue;
+          }
+          // Kept before it is reported or told, so a report lost is not
+          // followed by a second meeting or a second notice.
+          record
+            ..added = now
+            ..when = when;
+          await _keepSeen(seen, now);
+          added++;
+          made = true;
+          results.add({
+            'id': request.id,
+            'state': 'added',
+            'when': _cut(when, whenChars),
+          });
+          await _notice(
+            noticeId(request.id),
+            addedTitle,
+            '${draft.title} · $when',
+            payload: calendarDayPayload(day),
+            colour: account.colorValue,
+          );
+        } catch (e) {
+          // Anything not foreseen: this one left, and the rest still
+          // worked on.
+          debugPrint('[myemail] duet meetings: one not worked on: '
+              '${e.runtimeType}');
+          try {
+            await held('something went wrong in MyEmail');
+          } catch (_) {
+            // Left, then.
+          }
+        }
       }
     } catch (e) {
       // What was done is still reported; the rest is handed out again.
       debugPrint('[myemail] duet meetings: stopped: ${e.runtimeType}');
     } finally {
       // Every result in one call. One that does not arrive is harmless:
-      // the request is handed out again, and the calendar answers its
-      // transaction id with the event already made.
+      // the request is handed out again, and what was added is kept here.
       if (results.isNotEmpty) {
         await _report(client, base, key, device, results);
       }
       if (_given == null) client.close();
+      if (heard != null) await _keepStatus(heard, now, made: made);
     }
     // Left: taken, and neither added nor reported failed, so handed out
     // again once this device's time with them is up.
@@ -341,13 +445,15 @@ class DuetMeetings {
       added: added,
       failed: failed,
       left: left,
+      made: made,
       accountId: account.id,
     );
   }
 
-  /// What the connector hands out: none where it would not answer, or
+  /// What the connector hands out, and how it answered ([heard], as
+  /// [DuetMeetingsStatus] has it): none where it would not answer, or
   /// answered otherwise.
-  Future<List<DuetMeetingRequest>> _take(
+  Future<({List<DuetMeetingRequest> requests, String heard})> _take(
     http.Client client,
     String base,
     String key,
@@ -359,12 +465,15 @@ class DuetMeetings {
     });
     if (response == null) {
       debugPrint('[myemail] duet meetings: the connector did not answer');
-      return const [];
+      return (requests: const <DuetMeetingRequest>[], heard: 'silent');
     }
     if (response.statusCode != 200) {
       debugPrint('[myemail] duet meetings: the connector answered HTTP '
           '${response.statusCode}');
-      return const [];
+      return (
+        requests: const <DuetMeetingRequest>[],
+        heard: response.statusCode == 401 ? 'key' : 'silent',
+      );
     }
     Object? json;
     try {
@@ -373,10 +482,13 @@ class DuetMeetings {
       json = null;
     }
     final list = json is Map ? json['requests'] : null;
-    if (list is! List) return const [];
-    return [
-      for (final item in list) ?DuetMeetingRequest.fromJson(item),
-    ].take(perTake).toList();
+    if (list is! List) return (requests: const <DuetMeetingRequest>[], heard: 'ok');
+    return (
+      requests: [
+        for (final item in list) ?DuetMeetingRequest.fromJson(item),
+      ].take(perTake).toList(),
+      heard: 'ok',
+    );
   }
 
   Future<void> _report(
@@ -420,20 +532,20 @@ class DuetMeetings {
     }
   }
 
-  /// Said to Ron. A tap opens the calendar on [day].
+  /// Said to Ron. Never throws.
   Future<void> _notice(
-    String requestId,
+    int id,
     String title,
     String body, {
-    required DateTime day,
+    required String payload,
     int? colour,
   }) async {
     try {
       await notifier.showMeetingNotice(
-        id: noticeId(requestId),
+        id: id,
         title: title,
         body: body,
-        payload: calendarDayPayload(day),
+        payload: payload,
         colour: colour,
       );
     } catch (e) {
@@ -441,91 +553,158 @@ class DuetMeetings {
     }
   }
 
-  /// Ron told that [requestId] waits for [account]'s sign-in, unless he
-  /// was told before: on a later pass, or by the app or the background.
-  /// The record of those told is kept for [toldFor], and pruned as it is
-  /// written.
+  /// Ron told that Duet's meetings wait for [account]'s sign-in, unless he
+  /// was told for this request before, on a later pass, or by the app or
+  /// the background. One notice for the account, the latest in the place
+  /// of any before it; a tap opens the account's settings, where Sign in
+  /// again is.
   Future<void> _tellWaiting(
-    String requestId,
+    _Seen record,
     Account account,
+    Map<String, _Seen> seen,
     DateTime now,
   ) async {
-    final told = await _readTold();
-    if (told.containsKey(requestId)) return;
-    told.removeWhere((_, at) => now.difference(at).abs() > toldFor);
-    told[requestId] = now;
+    if (record.told) return;
+    record.told = true;
     // Kept before it is said, so it is never said twice.
-    await ui.writeString(
-      UiStateKeys.duetMeetingsTold,
-      jsonEncode({
-        for (final MapEntry(:key, :value) in told.entries)
-          key: value.toIso8601String(),
-      }),
+    await _keepSeen(seen, now);
+    await _notice(
+      waitingNoticeId(account.id),
+      waitingTitle,
+      '${account.displayName} needs Sign in again',
+      payload: passwordPayload(account.id),
+      colour: account.colorValue,
     );
-    try {
-      await notifier.showMeetingNotice(
-        id: noticeId(requestId),
-        title: waitingTitle,
-        body: '${account.displayName} needs Sign in again',
-        // The account's settings, where Sign in again is.
-        payload: passwordPayload(account.id),
-        colour: account.colorValue,
-      );
-    } catch (e) {
-      debugPrint('[myemail] duet meetings: notice not shown: ${e.runtimeType}');
-    }
   }
 
-  /// The requests told of as waiting for a sign-in, and when, as the
-  /// device has them.
-  Future<Map<String, DateTime>> _readTold() async {
+  /// What became of the requests this device has seen, as the device has
+  /// it.
+  Future<Map<String, _Seen>> _readSeen() async {
     try {
-      final j = jsonDecode(await _readNow(UiStateKeys.duetMeetingsTold) ?? '{}');
+      final j = jsonDecode(await _readNow(UiStateKeys.duetMeetingsSeen) ?? '{}');
       if (j is! Map) return {};
       return {
         for (final MapEntry(:key, :value) in j.entries)
-          if (key is String) key: ?DateTime.tryParse('$value'),
+          if (key is String) key: ?_Seen.fromJson(value),
       };
     } on FormatException {
       return {};
     }
   }
 
+  /// [seen] kept, with what the app or the background kept meanwhile
+  /// joined into it, and those older than [keptFor] gone. Never throws.
+  Future<void> _keepSeen(Map<String, _Seen> seen, DateTime now) async {
+    try {
+      for (final MapEntry(:key, :value) in (await _readSeen()).entries) {
+        final own = seen[key];
+        if (own == null) {
+          seen[key] = value;
+        } else {
+          own.join(value);
+        }
+      }
+      seen.removeWhere((_, s) => now.difference(s.last).abs() > keptFor);
+      await ui.writeString(
+        UiStateKeys.duetMeetingsSeen,
+        jsonEncode({
+          for (final MapEntry(:key, :value) in seen.entries)
+            key: value.toJson(),
+        }),
+      );
+    } catch (e) {
+      debugPrint('[myemail] duet meetings: not kept: ${e.runtimeType}');
+    }
+  }
+
+  /// How the connector last answered ([heard]: "ok", "key" for the key
+  /// refused, "silent" for no answer), and when a meeting was last added,
+  /// for the Duet screen. Written only where it changes. Never throws.
+  Future<void> _keepStatus(
+    String heard,
+    DateTime now, {
+    required bool made,
+  }) async {
+    try {
+      final before =
+          DuetMeetingsStatus.from(await _readNow(UiStateKeys.duetMeetingsStatus));
+      if (!made && heard == 'ok' && before?.heard == 'ok') return;
+      final added = made ? now : before?.added;
+      await ui.writeString(
+        UiStateKeys.duetMeetingsStatus,
+        jsonEncode({
+          'heard': heard,
+          'at': now.toIso8601String(),
+          'added': ?added?.toIso8601String(),
+        }),
+      );
+    } catch (e) {
+      debugPrint('[myemail] duet meetings: status not kept: ${e.runtimeType}');
+    }
+  }
+
   /// The notice's id for a request: the same for the same request in the
   /// app and the background, so a later word about it takes the earlier
-  /// one's place. FNV-1a, not `hashCode`, which Dart does not promise to
-  /// keep between runs.
-  static int noticeId(String requestId) {
+  /// one's place.
+  static int noticeId(String requestId) => _fnv('duet-meeting:$requestId');
+
+  /// The id of the notice that an account's sign-in holds Duet's meetings
+  /// back: one for the account, whichever request it was for.
+  static int waitingNoticeId(String accountId) =>
+      _fnv('duet-waiting:$accountId');
+
+  /// FNV-1a, not `hashCode`, which Dart does not promise to keep between
+  /// runs.
+  static int _fnv(String text) {
     var h = 0x811c9dc5;
-    for (final c in 'duet-meeting:$requestId'.codeUnits) {
+    for (final c in text.codeUnits) {
       h = ((h ^ c) * 0x01000193) & 0xffffffff;
     }
     return h & 0x7fffffff;
   }
 
-  /// The phone's zone: [given] where the caller could ask, kept for the
+  /// The phone's zone: [given] where the caller could ask and it is a zone
+  /// MyEmail knows (by [knownZone]: "GMT" is UTC), kept for the
   /// background; otherwise the one kept, while it still has the phone's
-  /// offset now, so a phone taken to another zone since is not read on
-  /// the old one's clock. Null where neither will do: the times are then
-  /// the phone's own, and go as UTC.
-  Future<String?> _zone(String? given, DateTime now) async {
+  /// offset now, so a phone taken to another zone since is not read on the
+  /// old one's clock, and [kept] says to try it at each meeting's own time
+  /// too. Null where neither will do: the times are then the phone's own,
+  /// and go as UTC.
+  Future<({String? zone, bool kept})> _zone(String? given, DateTime now) async {
     final kept = await _readNow(UiStateKeys.deviceZone);
-    if (given != null && given.isNotEmpty) {
-      if (given != kept) await ui.writeString(UiStateKeys.deviceZone, given);
-      return given;
+    final known = given == null ? null : knownZone(given.trim());
+    if (known != null) {
+      if (known != kept) await ui.writeString(UiStateKeys.deviceZone, known);
+      return (zone: known, kept: false);
     }
-    if (kept == null || kept.isEmpty) return null;
-    return zoneHasOffsetNow(kept, now) ? kept : null;
+    final own = kept == null ? null : knownZone(kept);
+    return (zone: own != null && zoneFits(own, now) ? own : null, kept: true);
   }
 
-  /// Whether the clock in [zone] reads what the phone's reads at [now].
-  static bool zoneHasOffsetNow(String zone, DateTime now) {
+  /// Whether the clock in [zone] reads [wall]'s figures at the instant the
+  /// phone's own clock does.
+  static bool zoneFits(String zone, DateTime wall) {
     try {
-      final wall = DateTime(now.year, now.month, now.day, now.hour, now.minute);
-      return instantIn(wall, zone).isAtSameMomentAs(wall);
+      final local =
+          DateTime(wall.year, wall.month, wall.day, wall.hour, wall.minute);
+      return instantIn(local, zone).isAtSameMomentAs(local);
     } catch (_) {
       return false;
     }
+  }
+
+  /// Whether the zone kept, [zone], has the phone's offset at [request]'s
+  /// start: a whole day's at its midday, as a midnight some zones skip is
+  /// no test. One whose start cannot be read is refused for that anyway.
+  static bool _keptFits(String zone, DuetMeetingRequest request) {
+    final start = request.allDay ? _day(request.start) : _time(request.start);
+    if (start == null) return true;
+    return zoneFits(
+      zone,
+      request.allDay
+          ? DateTime(start.year, start.month, start.day, 12)
+          : start,
+    );
   }
 
   /// This device's name to the connector, made the first time.
@@ -554,25 +733,116 @@ class DuetMeetings {
       text.length <= chars ? text : text.substring(0, chars);
 
   /// Why [e] stops a meeting for good, in plain words, or null for what
-  /// passes: no connection, a server in trouble, a throttle, a sign-in to
-  /// redo (or an administrator's consent), or anything not known to be
-  /// final. Never the server's own text.
-  static String? reasonFor(Object e) => switch (e) {
+  /// passes: no connection, a server in trouble, a throttle, Graph's
+  /// timeout (408) or clash (409), a sign-in to redo (or an
+  /// administrator's consent), or anything not known to be final. Never
+  /// the server's own text. [problem] is the meeting's own, as the
+  /// calendars' check refuses it.
+  static String? reasonFor(Object e, {String? problem}) => switch (e) {
         CalendarNotTaken(throttled: true) => null,
+        CalendarNotTaken(status: 408 || 409) => null,
         CalendarNotTaken() || CalendarRefused() =>
           'The calendar refused it.',
         CalendarUnavailable() =>
           "That account's calendar can't take meetings from MyEmail.",
-        ArgumentError() => 'It could not be made into a meeting.',
+        // That check's, alone: a RangeError from a slip in the code is an
+        // ArgumentError too.
+        ArgumentError(:final message)
+            when e is! RangeError && problem != null && message == problem =>
+          notAMeeting,
         _ => null,
+      };
+
+  /// What held a meeting back, in a few plain words, for the reason given
+  /// when it has been held back for a day.
+  static String causeOf(Object e) => switch (e) {
+        NeedsSignIn() => 'the account needed Sign in again',
+        CalendarNotTaken() => 'the calendar was busy',
+        ConnectionFailed() => "the calendar couldn't be reached",
+        _ => 'something went wrong in MyEmail',
       };
 }
 
-/// What [request] becomes on [accountId]'s main calendar: its title, its
-/// times on the clock of the zone it names, or the phone's ([deviceZone])
-/// where it names none, a whole day on the phone's clock whatever it
-/// names, as New meeting has one, with its last day as the calendars' code
-/// takes it, its reminder and how it shows, its place, and its notes with
+/// What became of a request on this device: when it was first seen, when
+/// it was added and what its `when` said, and whether Ron was told it
+/// waits for a sign-in.
+class _Seen {
+  _Seen(this.first);
+
+  DateTime first;
+  DateTime? added;
+  String? when;
+  bool told = false;
+
+  /// The last that happened to it, which it is kept from.
+  DateTime get last => added ?? first;
+
+  /// What [other] knows of the same request joined in.
+  void join(_Seen other) {
+    if (other.first.isBefore(first)) first = other.first;
+    if (added == null && other.added != null) {
+      added = other.added;
+      when = other.when;
+    }
+    told = told || other.told;
+  }
+
+  Map<String, Object?> toJson() => {
+        'first': first.toIso8601String(),
+        'added': ?added?.toIso8601String(),
+        'when': ?when,
+        if (told) 'told': true,
+      };
+
+  static _Seen? fromJson(Object? json) {
+    if (json is! Map) return null;
+    final first = DateTime.tryParse('${json['first']}');
+    if (first == null) return null;
+    final when = json['when'];
+    return _Seen(first)
+      ..added = DateTime.tryParse('${json['added']}')
+      ..when = when is String ? when : null
+      ..told = json['told'] == true;
+  }
+}
+
+/// What the Duet screen says of the meetings: how the connector answered
+/// the last ask ([heard]: "ok", "key" where it refused the upload key,
+/// "silent" where it did not answer) and when ([at]), and when this
+/// device last added one ([added]).
+@immutable
+class DuetMeetingsStatus {
+  const DuetMeetingsStatus({required this.heard, this.at, this.added});
+
+  final String heard;
+  final DateTime? at;
+  final DateTime? added;
+
+  /// As [UiStateKeys.duetMeetingsStatus] keeps it; null for none.
+  static DuetMeetingsStatus? from(String? text) {
+    if (text == null) return null;
+    try {
+      final j = jsonDecode(text);
+      if (j is! Map) return null;
+      return DuetMeetingsStatus(
+        heard: '${j['heard'] ?? ''}',
+        at: DateTime.tryParse('${j['at'] ?? ''}'),
+        added: DateTime.tryParse('${j['added'] ?? ''}'),
+      );
+    } on FormatException {
+      return null;
+    }
+  }
+}
+
+/// What [request] becomes on [accountId]'s main calendar: its title; its
+/// times on the phone's clock with the phone's zone ([deviceZone]) beside
+/// them, as New meeting sends them, where it names no zone or the phone's
+/// own; where it names another, the instants they are there, in UTC,
+/// which every calendar takes (Graph's list of zone names lacks many, as
+/// Europe/Rome); a whole day on the phone's clock whatever it names, as
+/// New meeting has one, with its last day as the calendars' code takes it;
+/// its reminder and how it shows, its place, and its notes with
 /// [DuetMeetings.closingLine] under them. Nobody on it and not held
 /// online, ever. Throws [DuetMeetingRefused] for one that cannot be read,
 /// and [DuetMeetingNotYet] for a whole day while the phone's zone is not
@@ -585,23 +855,26 @@ MeetingDraft duetMeetingDraft(
   final title = request.title.trim();
   if (title.isEmpty) throw const DuetMeetingRefused('It had no title.');
   final named = request.allDay ? null : request.timeZone;
-  final String? zone;
-  if (named != null) {
-    zone = knownZone(named) ??
-        (throw const DuetMeetingRefused(
-            "Its time zone isn't one MyEmail knows."));
-  } else {
-    zone = deviceZone;
-  }
-  final start = request.allDay ? _day(request.start) : _time(request.start);
-  final end = request.allDay ? _day(request.end) : _time(request.end);
+  final there = named == null
+      ? null
+      : knownZone(named) ??
+          (throw const DuetMeetingRefused(
+              "Its time zone isn't one MyEmail knows."));
+  var start = request.allDay ? _day(request.start) : _time(request.start);
+  var end = request.allDay ? _day(request.end) : _time(request.end);
   if (start == null || end == null) {
     throw const DuetMeetingRefused('Its start or end could not be read.');
   }
   if (request.allDay ? end.isBefore(start) : !end.isAfter(start)) {
     throw const DuetMeetingRefused('It ends before it starts.');
   }
-  if (request.allDay && zone == null) throw const DuetMeetingNotYet();
+  if (request.allDay && deviceZone == null) throw const DuetMeetingNotYet();
+  var zone = deviceZone;
+  if (there != null && there != deviceZone) {
+    start = instantIn(start, there).toUtc();
+    end = instantIn(end, there).toUtc();
+    zone = 'UTC';
+  }
   final notes = request.notes?.trim() ?? '';
   // The connector always says; Outlook's own where it did not.
   final minutes = request.reminderMinutes ?? (request.allDay ? 1080 : 15);
@@ -609,9 +882,9 @@ MeetingDraft duetMeetingDraft(
     accountId: accountId,
     title: title,
     // The times as figures on the clock of the zone they are in, with its
-    // name beside them, as New meeting sets one in another zone. A whole
-    // day is its first and last day, both at midnight, as the draft has
-    // them; the day after the last goes on the wire.
+    // name beside them. A whole day is its first and last day, both at
+    // midnight, as the draft has them; the day after the last goes on the
+    // wire.
     start: start,
     end: end,
     allDay: request.allDay,
@@ -634,17 +907,17 @@ MeetingDraft duetMeetingDraft(
   );
 }
 
-/// [name] as the phone's zone list has it, or null for one it does not
-/// know. An old name ([oldZoneNames]) is its modern one, which is also what
-/// Graph is given.
+/// [name] as MyEmail knows it, or null for one it does not. An old name in
+/// [oldZoneNames] is its modern one; any other name the zone database has
+/// for a zone ("US/Hawaii", "Japan") is taken as it is.
 String? knownZone(String name) {
   final modern = oldZoneNames[name] ?? name;
-  return modern == 'UTC' || isTimeZone(modern) ? modern : null;
+  return modern == 'UTC' || isTimeZone(modern, links: true) ? modern : null;
 }
 
 /// Old names of zones, which browsers and Node still take, and the modern
-/// name of each: the phone's zone list has only the modern ones. The
-/// connector keeps the same table, so these seldom reach the phone.
+/// name of each, as the connector keeps them too: the phone's own name
+/// for its zone is kept by the modern one, and "GMT" is UTC.
 const oldZoneNames = {
   'Asia/Calcutta': 'Asia/Kolkata',
   'Europe/Kiev': 'Europe/Kyiv',
@@ -664,33 +937,41 @@ const oldZoneNames = {
 
 /// The instant [draft] ends: a whole day at the midnight after its last
 /// day, on the clock of its zone, or the phone's where it has none.
-DateTime endOf(MeetingDraft draft) {
-  final end = draft.allDay ? dayAfter(draft.end) : draft.end;
+DateTime endOf(MeetingDraft draft) =>
+    _instantOf(draft, draft.allDay ? dayAfter(draft.end) : draft.end);
+
+/// The instant [t], one of [draft]'s times, stands for: on the clock of its
+/// zone, or the phone's where it has none.
+DateTime _instantOf(MeetingDraft draft, DateTime t) {
   final zone = draft.timeZone;
-  return zone == null ? end : instantIn(end, zone);
+  return zone == null ? t : instantIn(t, zone);
 }
 
 /// The day [draft] starts on the phone's calendar: a whole day's first
 /// day, and a meeting's day where its start falls on the phone's clock.
 DateTime phoneDayOf(MeetingDraft draft) {
-  final zone = draft.timeZone;
-  final start = draft.allDay || zone == null
-      ? draft.start
-      : instantIn(draft.start, zone).toLocal();
+  final start =
+      draft.allDay ? draft.start : _instantOf(draft, draft.start).toLocal();
   return DateTime(start.year, start.month, start.day);
 }
 
 /// When [draft] is, in the phone's words, for the connector's `when` and
 /// the notice: "Sat 19 Dec 2026, 10:00–10:30 (America/New_York)". [named]
-/// is the zone a timed request named, said after the times; none where
-/// they are the phone's own.
+/// is the zone a timed request named where it is not the phone's own: the
+/// times on its clock, and its name after them.
 String whenOf(MeetingDraft draft, {String? named, required bool use24h}) {
   String date(DateTime d) =>
       '${_weekdays[d.weekday - 1]} ${d.day} ${_months[d.month - 1]} ${d.year}';
   String clock(DateTime t) => formatClock(t, use24h: use24h);
   bool sameDay(DateTime a, DateTime b) =>
       a.year == b.year && a.month == b.month && a.day == b.day;
-  final s = draft.start, e = draft.end;
+  final there = draft.allDay ? null : named;
+  final s = there == null
+      ? draft.start
+      : wallClockIn(_instantOf(draft, draft.start), there);
+  final e = there == null
+      ? draft.end
+      : wallClockIn(_instantOf(draft, draft.end), there);
   final when = draft.allDay
       ? sameDay(s, e)
           ? '${date(s)}, all day'
@@ -698,7 +979,7 @@ String whenOf(MeetingDraft draft, {String? named, required bool use24h}) {
       : sameDay(s, e)
           ? '${date(s)}, ${clock(s)}–${clock(e)}'
           : '${date(s)}, ${clock(s)} – ${date(e)}, ${clock(e)}';
-  return named == null ? when : '$when ($named)';
+  return there == null ? when : '$when ($there)';
 }
 
 const _weekdays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
@@ -740,8 +1021,8 @@ DateTime? _real(int year, int month, int day) {
 /// [DuetMeetings.run] where something should not wait on it or fail with
 /// it: the background passes and the app's coming to the front, beside
 /// `sendToDuetIfDue`. [zone] as [DuetMeetings.run] takes it. After any
-/// meeting is added, [afterAdding] is told its account, so its calendar
-/// is read again, as after New meeting, and the meeting shows. [client]
+/// meeting is made, [afterAdding] is told its account, so its calendar is
+/// read again, as after New meeting, and the meeting shows. [client]
 /// and [clock] are a test's own.
 Future<void> takeDuetMeetingsIfDue(
   MailEngine engine,
@@ -762,7 +1043,7 @@ Future<void> takeDuetMeetingsIfDue(
       client: client,
       clock: clock,
     ).run(zone: zone);
-    if (result.added > 0 && result.accountId != null) {
+    if (result.made && result.accountId != null) {
       await afterAdding?.call(result.accountId!);
     }
   } catch (e) {

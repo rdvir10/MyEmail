@@ -5,15 +5,24 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:myemail/data/auth/oauth_token.dart';
+import 'package:myemail/data/calendar/device_calendar.dart';
+import 'package:myemail/data/credential_store.dart';
+import 'package:myemail/data/duet/duet_meetings.dart' show DuetMeetingsStatus;
+import 'package:myemail/data/duet/duet_uploader.dart';
 import 'package:myemail/data/notifications/mail_notifier.dart';
 import 'package:myemail/data/notifications/notification_action_isolate.dart';
 import 'package:myemail/data/notifications/notification_actions.dart';
 import 'package:myemail/data/notifications/pending_actions.dart';
 import 'package:myemail/data/sample/sample_mail_engine.dart';
 import 'package:myemail/data/ui_state_store.dart';
+import 'package:myemail/domain/account.dart';
+import 'package:myemail/domain/duet_settings.dart';
 import 'package:myemail/domain/mail_folder.dart';
 import 'package:myemail/domain/mail_message.dart';
 import 'package:myemail/domain/message_move.dart';
+import 'package:myemail/state/calendar_providers.dart'
+    show deviceCalendarProvider;
 import 'package:myemail/state/message_providers.dart';
 import 'package:myemail/state/providers.dart';
 import 'package:myemail/state/sync_providers.dart';
@@ -184,6 +193,68 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(engine.deleted, [message.id]);
+  });
+
+  testWidgets("Duet's meetings are asked for, with the phone's zone",
+      (tester) async {
+    // Meetings from Duet on for an account signed in with Microsoft. The
+    // connector is no real one, and the test's own web answers every
+    // request with a 400: no answer, as far as the pass can tell.
+    final hadco = (await tester.runAsync(() => engine.addOAuthAccount(
+          displayName: 'Hadco',
+          emailAddress: 'rdvir@hadco-metal.com',
+          provider: MailProvider.outlook,
+          token: OAuthToken(
+            accessToken: 'a',
+            refreshToken: 'r',
+            expiresAt: DateTime.utc(2030),
+          ),
+        )))!;
+    final ui = MemoryUiStateStore();
+    await ui.writeString(
+      UiStateKeys.duet,
+      DuetSettings(
+        enabled: true,
+        server: 'https://connector.example',
+        meetingsAccountId: hadco.id,
+      ).toJson(),
+    );
+    final secrets = MemoryCredentialStore();
+    await secrets.writeSecret(
+        DuetUploader.keyName, 'KEY1-KEY2-KEY3-KEY4-KEY5-KEY6');
+    tester.view.physicalSize = const Size(1400, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final c = ProviderContainer(
+      overrides: [
+        uiStateStoreProvider.overrideWithValue(ui),
+        mailEngineProvider.overrideWithValue(engine),
+        mailNotifierProvider.overrideWithValue(notifier),
+        credentialStoreProvider.overrideWithValue(secrets),
+        deviceCalendarProvider.overrideWithValue(
+            FakeDeviceCalendar(supported: false, timeZone: 'Asia/Jerusalem')),
+      ],
+    );
+    addTearDown(c.dispose);
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: c,
+        child: const MaterialApp(home: AppShell()),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await comeBack(tester);
+
+    expect(ui.readString(UiStateKeys.duetMeetingsLastRun), isNotNull);
+    expect(ui.readString(UiStateKeys.deviceZone), 'Asia/Jerusalem',
+        reason: 'kept for the background');
+    expect(
+        DuetMeetingsStatus.from(
+                ui.readString(UiStateKeys.duetMeetingsStatus))
+            ?.heard,
+        'silent');
   });
 
   testWidgets('the list is read again from the cache', (tester) async {

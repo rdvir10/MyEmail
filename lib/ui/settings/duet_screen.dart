@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../data/duet/duet_meetings.dart' show DuetMeetingsStatus;
 import '../../data/duet/duet_uploader.dart';
 import '../../data/ui_state_store.dart';
 import '../../domain/account.dart';
@@ -33,6 +34,9 @@ class _DuetScreenState extends ConsumerState<DuetScreen> {
   /// The last pass's line, and when.
   ({String line, DateTime? at, bool ok})? _status;
 
+  /// How the last ask for Duet's meetings went, by the app or the worker.
+  DuetMeetingsStatus? _meetings;
+
   @override
   void initState() {
     super.initState();
@@ -44,6 +48,12 @@ class _DuetScreenState extends ConsumerState<DuetScreen> {
         .readFresh(UiStateKeys.duetStatus)
         .then((text) {
       if (mounted && !_sending) setState(() => _status = _statusFrom(text));
+    });
+    ref
+        .read(uiStateStoreProvider)
+        .readFresh(UiStateKeys.duetMeetingsStatus)
+        .then((text) {
+      if (mounted) setState(() => _meetings = DuetMeetingsStatus.from(text));
     });
     ref
         .read(credentialStoreProvider)
@@ -142,7 +152,28 @@ class _DuetScreenState extends ConsumerState<DuetScreen> {
     final muted = theme.textTheme.bodySmall
         ?.copyWith(color: theme.colorScheme.onSurfaceVariant);
     final use24h = MediaQuery.alwaysUse24HourFormatOf(context);
+    String at(DateTime t) =>
+        '${formatDay(t)}, ${formatClock(t, use24h: use24h)}';
     final status = _status;
+    // One line of the last ask for meetings, while a calendar is named.
+    final asked = _meetings;
+    final meetingsLine = settings.meetingsAccountId == null || asked == null
+        ? null
+        : switch (asked) {
+            DuetMeetingsStatus(heard: 'key', at: final t?) => (
+                text: 'The connector refused the upload key · ${at(t)}',
+                ok: false,
+              ),
+            DuetMeetingsStatus(heard: 'silent', at: final t?) => (
+                text: "The connector didn't answer · ${at(t)}",
+                ok: false,
+              ),
+            DuetMeetingsStatus(heard: 'ok', added: final t?) => (
+                text: 'Last meeting added · ${at(t)}',
+                ok: true,
+              ),
+            _ => null,
+          };
     return Scaffold(
       appBar: AppBar(title: const Text('Claude (Duet)'), centerTitle: false),
       body: ListView(
@@ -321,6 +352,18 @@ class _DuetScreenState extends ConsumerState<DuetScreen> {
                 'Switch it on and put in the upload key first.',
                 key: const ValueKey('duet-meetings-off'),
                 style: muted,
+              ),
+            ),
+          if (meetingsLine != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+              child: Text(
+                meetingsLine.text,
+                key: const ValueKey('duet-meetings-status'),
+                style: meetingsLine.ok
+                    ? muted
+                    : theme.textTheme.bodySmall
+                        ?.copyWith(color: theme.colorScheme.error),
               ),
             ),
         ],
