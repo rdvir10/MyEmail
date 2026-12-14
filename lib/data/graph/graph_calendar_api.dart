@@ -1605,6 +1605,7 @@ class GraphCalendarApi {
     return CalendarNotTaken(
       'Microsoft refused the meeting (${code ?? 'HTTP $status'})'
       '${detail == null || detail.isEmpty ? '' : ': $detail'}',
+      status: status,
     );
   }
 

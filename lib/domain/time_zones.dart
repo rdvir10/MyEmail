@@ -1,4 +1,7 @@
-import 'package:timezone/data/latest.dart' as tzdata;
+import 'package:timezone/data/latest_all.dart' as tzdata;
+// The zones' own names, without their other names: what the pickers list.
+// ignore: implementation_imports
+import 'package:timezone/src/common_locations.dart' show commonLocations;
 import 'package:timezone/timezone.dart' as tz;
 
 /// The world's time zones, by their IANA names, for a meeting set in
@@ -8,6 +11,12 @@ import 'package:timezone/timezone.dart' as tz;
 /// with the summer offset, and a series begun in January 2019 went back
 /// an hour late when its end was changed (#55). The same zones; about
 /// 190 KB more in the app, and a few milliseconds more to read.
+///
+/// With the zones' other names too ("US/Hawaii", "Japan", "Europe/
+/// Amsterdam", each a copy of a zone's own), which Duet's meetings may
+/// name: about 190 KB more again. Only Duet's are read by those names
+/// ([isTimeZone]'s `links`); the pickers and everything else know the
+/// zones' own names alone, as before.
 
 var _loaded = false;
 
@@ -17,9 +26,15 @@ void _load() {
   _loaded = true;
 }
 
-/// Whether [name] is a zone the database knows.
-bool isTimeZone(String name) {
+/// The zones by their own names: the database the app read before it had
+/// the other names too.
+final Set<String> _ownNames = commonLocations.toSet();
+
+/// Whether [name] is a zone the database knows by its own name, or with
+/// [links] by another name of it too.
+bool isTimeZone(String name, {bool links = false}) {
   _load();
+  if (!links && !_ownNames.contains(name)) return false;
   try {
     tz.getLocation(name);
     return true;
@@ -39,7 +54,8 @@ tz.Location _location(String zone) {
 List<String> allTimeZones() {
   _load();
   return tz.timeZoneDatabase.locations.keys
-      .where((n) => n.contains('/') && !n.startsWith('Etc/'))
+      .where((n) =>
+          _ownNames.contains(n) && n.contains('/') && !n.startsWith('Etc/'))
       .toList()
     ..sort();
 }
