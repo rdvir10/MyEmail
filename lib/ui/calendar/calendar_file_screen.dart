@@ -17,6 +17,7 @@ import '../../domain/meeting_links.dart' show placeNamed;
 import '../../domain/text_direction.dart';
 import '../../state/calendar_providers.dart';
 import '../../state/calendar_view_providers.dart';
+import '../../state/meeting_alert_providers.dart' show meetingClockProvider;
 import '../../state/providers.dart';
 import '../../state/window_providers.dart';
 import '../common/bottom_message.dart';
@@ -76,7 +77,8 @@ class _CalendarFileScreenState extends ConsumerState<CalendarFileScreen> {
   /// Read off the UI's own isolate: a file of thousands of events, or one
   /// written to be slow, would otherwise hold the screen still until
   /// Android offered to close MyEmail.
-  late final Future<_Read> _reading = _readOff(widget.file.path);
+  late final Future<_Read> _reading =
+      _readOff(widget.file.path, ref.read(meetingClockProvider)());
 
   /// The target picked, by its key; the first offered until one is.
   String? _picked;
@@ -90,9 +92,11 @@ class _CalendarFileScreenState extends ConsumerState<CalendarFileScreen> {
   /// meeting, and never the first one answered again.
   final _transactions = <String, String>{};
 
-  static Future<_Read> _readOff(String path) async {
+  /// [now] is taken here, on the UI's isolate, where a test sets the
+  /// time: what has gone by is split off by it.
+  static Future<_Read> _readOff(String path, DateTime now) async {
     try {
-      return await Isolate.run(() => _read(path));
+      return await Isolate.run(() => _read(path, now));
     } catch (e) {
       debugPrint('[myemail] a calendar file could not be read apart: '
           '${e.runtimeType}');
@@ -107,10 +111,10 @@ class _CalendarFileScreenState extends ConsumerState<CalendarFileScreen> {
   /// The file at [path] read, all at once: a calendar is small, and one
   /// past [CalendarFile.largest] is not read at all. Android's copy of it
   /// is let go once it has been: a stranger's file is not kept.
-  static _Read _read(String path) {
+  static _Read _read(String path, DateTime now) {
     final f = File(path);
     try {
-      return _readFile(f);
+      return _readFile(f, now);
     } finally {
       _letGo(f);
     }
@@ -133,7 +137,7 @@ class _CalendarFileScreenState extends ConsumerState<CalendarFileScreen> {
     }
   }
 
-  static _Read _readFile(File f) {
+  static _Read _readFile(File f, DateTime now) {
     try {
       if (f.lengthSync() > CalendarFile.largest) {
         return (
@@ -155,7 +159,6 @@ class _CalendarFileScreenState extends ConsumerState<CalendarFileScreen> {
         );
       }
       // Worked out here, off the UI's isolate: a series is walked to today.
-      final now = DateTime.now();
       final today = DateTime(now.year, now.month, now.day);
       return (
         calendar: calendar,

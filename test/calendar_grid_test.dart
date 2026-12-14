@@ -1233,17 +1233,20 @@ void main() {
                 defaultWorkWeek, today, 0)
             .days;
         final lastWeek = days.sublist(days.length - 7);
+        // More than a box holds in any month: a month of five rows, or
+        // February's four, has taller boxes than one of six (nine fit
+        // December 2026's on the tablet upright, and no "+N more" showed).
         await pump(tester,
             view: CalendarViewMode.month,
             size: size,
             day: today,
             events: [
               for (final d in lastWeek)
-                for (var i = 0; i < 9; i++)
+                for (var i = 0; i < 20; i++)
                   meeting(
                       'w${d.day}-$i',
-                      DateTime(d.year, d.month, d.day, 9 + i),
-                      DateTime(d.year, d.month, d.day, 10 + i),
+                      DateTime(d.year, d.month, d.day, 8, 30 * i),
+                      DateTime(d.year, d.month, d.day, 8, 30 * i + 30),
                       title: 'Meeting $i'),
             ]);
         final foot = size.height - bar;
@@ -1253,7 +1256,7 @@ void main() {
               reason: 'the box of ${key(d)} runs under the bar');
           final more =
               find.descendant(of: box, matching: find.textContaining('more'));
-          expect(more, findsOneWidget, reason: 'nine meetings on ${key(d)}');
+          expect(more, findsOneWidget, reason: 'twenty meetings on ${key(d)}');
           expect(tester.getRect(more).bottom, lessThanOrEqualTo(foot),
               reason: '"more" of ${key(d)} is under the bar');
         }

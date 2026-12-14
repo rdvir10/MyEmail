@@ -25,6 +25,7 @@ import 'package:myemail/domain/recurrence.dart';
 import 'package:myemail/state/attachment_providers.dart';
 import 'package:myemail/state/calendar_providers.dart';
 import 'package:myemail/state/calendar_view_providers.dart';
+import 'package:myemail/state/meeting_alert_providers.dart';
 import 'package:myemail/state/providers.dart';
 import 'package:myemail/ui/calendar/calendar_file_screen.dart';
 import 'package:myemail/ui/messages/invite_card.dart';
@@ -70,6 +71,11 @@ void main() {
       'RRULE:FREQ=MONTHLY;BYDAY=FR;BYSETPOS=1\r\n'
       'END:VEVENT\r\n'
       'END:VCALENDAR\r\n';
+
+  /// The day these tests open the app on (the time a test's own): before
+  /// every date in the files above, so each of their events is still to
+  /// come whenever the tests run.
+  final openedOn = DateTime(2026, 11, 20, 10);
 
   late Directory temp;
   late FakeFileBridge bridge;
@@ -129,6 +135,7 @@ void main() {
       fileBridgeProvider.overrideWithValue(bridge),
       deviceCalendarProvider.overrideWithValue(phone),
       internetCalendarReaderProvider.overrideWithValue(links),
+      meetingClockProvider.overrideWithValue(() => openedOn),
     ]);
     addTearDown(c.dispose);
     await tester.runAsync(() async {
@@ -723,7 +730,7 @@ void main() {
 
     testWidgets('the list opens at the first event from today on, the ones '
         'before it above', (tester) async {
-      final today = DateTime.now();
+      final today = openedOn;
       String day(int fromToday) {
         final d = DateTime(today.year, today.month, today.day + fromToday);
         return '${d.year}${d.month.toString().padLeft(2, '0')}'
@@ -756,7 +763,7 @@ void main() {
 
     testWidgets('a series still running counts as from today, however long '
         'ago it began', (tester) async {
-      final today = DateTime.now();
+      final today = openedOn;
       String day(int fromToday) {
         final d = DateTime(today.year, today.month, today.day + fromToday);
         return '${d.year}${d.month.toString().padLeft(2, '0')}'
