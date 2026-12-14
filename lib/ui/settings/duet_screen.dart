@@ -6,13 +6,15 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../data/duet/duet_uploader.dart';
 import '../../data/ui_state_store.dart';
 import '../../domain/account.dart';
+import '../../state/calendar_view_providers.dart' show calendarAccountsProvider;
 import '../../state/duet_providers.dart';
 import '../../state/providers.dart';
 import '../messages/date_format.dart';
 
 /// Settings, Claude (Duet): the Inboxes MyEmail sends to Ron's connector for
 /// Claude, where Duet reads them. Text only, the newest messages, after each
-/// mail check.
+/// mail check. And the calendar Duet may add meetings to, which MyEmail
+/// takes from the connector at each check (see `takeDuetMeetingsIfDue`).
 class DuetScreen extends ConsumerStatefulWidget {
   const DuetScreen({super.key});
 
@@ -89,6 +91,8 @@ class _DuetScreenState extends ConsumerState<DuetScreen> {
   /// next pass sends every account with it, not hours later. The key itself
   /// is kept only with the account secrets.
   Future<void> _keyTyped(String key) async {
+    // Meetings from Duet need a key: its picker follows the field.
+    setState(() {});
     // Taken before the wait: the screen may be closed by the time the key
     // is kept, and the records must go all the same.
     final uploader = ref.read(duetUploaderProvider);
@@ -123,6 +127,18 @@ class _DuetScreenState extends ConsumerState<DuetScreen> {
     final settings = ref.watch(duetSettingsProvider);
     final notifier = ref.read(duetSettingsProvider.notifier);
     final accounts = ref.watch(accountsProvider).value ?? const <Account>[];
+    // Those whose calendar MyEmail writes to itself: signed in with
+    // Microsoft or Google, and not a shared mailbox.
+    final calendars = ref.watch(calendarAccountsProvider);
+    // Only while switched on with a key: the connector is asked with it.
+    final meetingsWork = settings.enabled && _key.text.trim().isNotEmpty;
+    // None, shown as '' (a dropdown's value), where the account named is
+    // no longer one of those.
+    final meetingsTo = calendars
+            .where((a) => a.id == settings.meetingsAccountId)
+            .firstOrNull
+            ?.id ??
+        '';
     final muted = theme.textTheme.bodySmall
         ?.copyWith(color: theme.colorScheme.onSurfaceVariant);
     final use24h = MediaQuery.alwaysUse24HourFormatOf(context);
@@ -258,6 +274,55 @@ class _DuetScreenState extends ConsumerState<DuetScreen> {
               style: muted,
             ),
           ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 20, 16, 4),
+            child: Text(
+              'Meetings from Duet',
+              style: theme.textTheme.labelMedium
+                  ?.copyWith(color: theme.colorScheme.primary),
+            ),
+          ),
+          ListTile(
+            title: const Text('Duet may add meetings to'),
+            subtitle: const Text(
+              'Only on this calendar, with nobody invited. Each one is added '
+              "at the next check, and you're told.",
+            ),
+            enabled: meetingsWork,
+            trailing: DropdownButton<String>(
+              key: const ValueKey('duet-meetings-account'),
+              value: meetingsTo,
+              onChanged: meetingsWork
+                  ? (id) => notifier
+                      .setMeetingsAccount(id == null || id.isEmpty ? null : id)
+                  : null,
+              disabledHint: Text(
+                calendars
+                        .where((a) => a.id == meetingsTo)
+                        .firstOrNull
+                        ?.displayName ??
+                    'None',
+              ),
+              items: [
+                const DropdownMenuItem(value: '', child: Text('None')),
+                for (final a in calendars)
+                  DropdownMenuItem(
+                    key: ValueKey('duet-meetings-account:${a.id}'),
+                    value: a.id,
+                    child: Text(a.displayName),
+                  ),
+              ],
+            ),
+          ),
+          if (!meetingsWork)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 0),
+              child: Text(
+                'Switch it on and put in the upload key first.',
+                key: const ValueKey('duet-meetings-off'),
+                style: muted,
+              ),
+            ),
         ],
       ),
     );
