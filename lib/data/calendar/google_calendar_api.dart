@@ -116,10 +116,9 @@ class GoogleCalendarApi {
 
   /// [key], a meeting's transaction id, as Google takes an event's id:
   /// base32hex, lowercase letters to v and digits. One already so, as
-  /// [MeetingDraft.newTransactionId] makes them, is used as it is; any
-  /// other is written as the hex of its bytes, the same each time, so a
-  /// second try is still known as one. A request from Duet has an id such
-  /// as "dm_…", which Google refuses as it is.
+  /// [MeetingDraft.newTransactionId] makes them and as Duet's requests have
+  /// them, is used as it is; any other is written as the hex of its bytes,
+  /// the same each time, so a second try is still known as one.
   static String eventIdFor(String key) =>
       RegExp(r'^[a-v0-9]+$').hasMatch(key)
           ? key

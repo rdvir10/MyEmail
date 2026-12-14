@@ -545,10 +545,10 @@ class _AppShellState extends ConsumerState<AppShell>
       );
 
   /// The meetings Duet asked for, added while the app is in front, every
-  /// minute at most; the background does it otherwise. The phone's zone is
-  /// asked here, and kept for the background, which cannot ask. A meeting
-  /// added is read back from its calendar, as after New meeting, and its
-  /// reminder set. Never throws.
+  /// five minutes at most; the background does it otherwise. The phone's
+  /// zone is asked here, and kept for the background, which cannot ask: a
+  /// whole day waits for it there. A meeting added is read back from its
+  /// calendar, as after New meeting, and its reminder set. Never throws.
   Future<void> _takeDuetMeetings() async {
     // Taken before the waits: the shell may be gone by the time a meeting
     // is added.

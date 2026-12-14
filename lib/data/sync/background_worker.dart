@@ -834,7 +834,7 @@ Future<bool> _runLive(Map<String, dynamic>? inputData) async {
             SecureCredentialStore(),
           ),
         );
-        // The meetings Duet asked for, at most every minute.
+        // The meetings Duet asked for, at most every five minutes.
         await stepAfterMail(
           'duet meetings',
           takeDuetMeetingsIfDue(

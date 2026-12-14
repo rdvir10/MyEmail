@@ -177,11 +177,13 @@ abstract final class UiStateKeys {
 
   /// The meetings Duet asks for (see `takeDuetMeetingsIfDue`): this
   /// device's own name to the connector, a random one, which marks the
-  /// requests it has taken; and when it last asked. Written by the worker
+  /// requests it has taken; when it last asked; and the requests Ron was
+  /// told wait for a sign-in, so he is told once. Written by the worker
   /// and the app, so read with [UiStateStore.readFresh]. Not in the backup:
-  /// the name is this device's.
+  /// they are this device's.
   static const duetDevice = 'duet.device.v1';
   static const duetMeetingsLastRun = 'duet.meetings-last-run.v1';
+  static const duetMeetingsTold = 'duet.meetings-told.v1';
 
   /// The phone's zone by its IANA name, as the app last heard it, for the
   /// background, which cannot ask: Duet's meetings are set on its clock.
