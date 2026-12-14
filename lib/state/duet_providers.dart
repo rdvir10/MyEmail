@@ -42,18 +42,27 @@ class DuetSettingsNotifier extends Notifier<DuetSettings> {
             : ({...state.readOnce}..remove(accountId)),
       );
 
+  /// The account whose calendar Duet may add meetings to, or null for
+  /// none.
+  void setMeetingsAccount(String? accountId) =>
+      state = state.copyWith(meetingsAccountId: accountId);
+
   /// [accountIds] removed from the app: no longer sent, so the next pass
   /// clears them from the connector. Left ticked, Settings went on counting
   /// them, and the Duet screen, which lists only the accounts there now,
-  /// could not untick them.
+  /// could not untick them. One that took Duet's meetings takes none now.
   void forget(Set<String> accountIds) {
+    final meetings = state.meetingsAccountId;
+    final meetingsGone = meetings != null && accountIds.contains(meetings);
     if (!accountIds.any(state.accounts.contains) &&
-        !accountIds.any(state.readOnce.contains)) {
+        !accountIds.any(state.readOnce.contains) &&
+        !meetingsGone) {
       return;
     }
     state = state.copyWith(
       accounts: state.accounts.difference(accountIds),
       readOnce: state.readOnce.difference(accountIds),
+      meetingsAccountId: meetingsGone ? null : meetings,
     );
   }
 }

@@ -12,6 +12,7 @@ class DuetSettings {
     this.server = defaultServer,
     this.accounts = const {},
     this.readOnce = const {},
+    this.meetingsAccountId,
   });
 
   static const defaultServer = 'https://myemail-duet.vercel.app';
@@ -28,6 +29,12 @@ class DuetSettings {
   /// read them, or after a day: Hadco's. Only the last day's mail is sent.
   final Set<String> readOnce;
 
+  /// The account whose calendar Duet may add meetings to, by id: its main
+  /// calendar, with nobody invited (see `takeDuetMeetingsIfDue`). Null, the
+  /// default, for none: what Duet asks for then waits on the connector
+  /// until it expires.
+  final String? meetingsAccountId;
+
   /// Whether [address] is one whose mail is sent read-once at first: Hadco's.
   static bool readOnceByDefault(String address) =>
       address.toLowerCase().trim().endsWith('@hadco-metal.com');
@@ -37,12 +44,16 @@ class DuetSettings {
     String? server,
     Set<String>? accounts,
     Set<String>? readOnce,
+    Object? meetingsAccountId = _keep,
   }) =>
       DuetSettings(
         enabled: enabled ?? this.enabled,
         server: server ?? this.server,
         accounts: accounts ?? this.accounts,
         readOnce: readOnce ?? this.readOnce,
+        meetingsAccountId: identical(meetingsAccountId, _keep)
+            ? this.meetingsAccountId
+            : meetingsAccountId as String?,
       );
 
   String toJson() => jsonEncode({
@@ -50,9 +61,12 @@ class DuetSettings {
         'server': server,
         'accounts': accounts.toList()..sort(),
         'readOnce': readOnce.toList()..sort(),
+        'meetingsAccountId': ?meetingsAccountId,
       });
 
   /// Read back, or the defaults for nothing kept or something unreadable.
+  /// A record from before Duet could add meetings has no account for them:
+  /// off.
   static DuetSettings fromJson(String? text) {
     if (text == null || text.isEmpty) return const DuetSettings();
     try {
@@ -63,6 +77,7 @@ class DuetSettings {
               if (s is String && s.isNotEmpty) s,
           };
       final server = j['server'];
+      final meetings = j['meetingsAccountId'];
       return DuetSettings(
         enabled: j['enabled'] == true,
         server: server is String && server.trim().isNotEmpty
@@ -70,6 +85,8 @@ class DuetSettings {
             : defaultServer,
         accounts: ids(j['accounts']),
         readOnce: ids(j['readOnce']),
+        meetingsAccountId:
+            meetings is String && meetings.isNotEmpty ? meetings : null,
       );
     } on FormatException {
       return const DuetSettings();
@@ -82,7 +99,8 @@ class DuetSettings {
       other.enabled == enabled &&
       other.server == server &&
       setEquals(other.accounts, accounts) &&
-      setEquals(other.readOnce, readOnce);
+      setEquals(other.readOnce, readOnce) &&
+      other.meetingsAccountId == meetingsAccountId;
 
   @override
   int get hashCode => Object.hash(
@@ -90,5 +108,8 @@ class DuetSettings {
         server,
         Object.hashAllUnordered(accounts),
         Object.hashAllUnordered(readOnce),
+        meetingsAccountId,
       );
 }
+
+const _keep = Object();

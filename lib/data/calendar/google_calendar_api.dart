@@ -83,7 +83,8 @@ class GoogleCalendarApi {
     // The event's id is chosen here, so that a Send tapped again after an
     // answer that never came is refused as a duplicate rather than making
     // a second event and inviting everyone twice.
-    final key = meeting.transactionId ?? MeetingDraft.newTransactionId();
+    final key = eventIdFor(
+        meeting.transactionId ?? MeetingDraft.newTransactionId());
     // Built once: a try sent again after a refused token asks for the same
     // link, and Google makes one link for one ask.
     final body = jsonEncode({...eventJson(meeting), 'id': key});
@@ -112,6 +113,20 @@ class GoogleCalendarApi {
       joinUrl: _joinUrlOf(json),
     );
   }
+
+  /// [key], a meeting's transaction id, as Google takes an event's id:
+  /// base32hex, lowercase letters to v and digits. One already so, as
+  /// [MeetingDraft.newTransactionId] makes them, is used as it is; any
+  /// other is written as the hex of its bytes, the same each time, so a
+  /// second try is still known as one. A request from Duet has an id such
+  /// as "dm_…", which Google refuses as it is.
+  static String eventIdFor(String key) =>
+      RegExp(r'^[a-v0-9]+$').hasMatch(key)
+          ? key
+          : [
+              for (final b in utf8.encode(key))
+                b.toRadixString(16).padLeft(2, '0'),
+            ].join();
 
   /// Make the meeting's Meet meeting now, on an event with nobody on it
   /// and nobody told, so its invite text can be shown before Send; see
@@ -1377,6 +1392,7 @@ class GoogleCalendarApi {
       // Turned away, not done (#53).
       return const CalendarNotTaken(
         'Google is rate limiting this account. Try again shortly.',
+        throttled: true,
       );
     }
     if (status == 403) {

@@ -1592,7 +1592,8 @@ class GraphCalendarApi {
       // Worth retrying, so it reads as a connection problem rather than as
       // something the person did; but turned away, not done (#53).
       return const CalendarNotTaken(
-          'Microsoft is rate limiting this account. Try again shortly.');
+          'Microsoft is rate limiting this account. Try again shortly.',
+          throttled: true);
     }
     if (status >= 500) {
       // A server in trouble may have done it all the same.

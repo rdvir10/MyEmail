@@ -12,5 +12,10 @@ import '../mail_engine.dart' show ConnectionFailed;
 /// all, or a server in trouble (a 5xx), after which it may have been
 /// carried out.
 class CalendarNotTaken extends ConnectionFailed {
-  const CalendarNotTaken(super.message);
+  const CalendarNotTaken(super.message, {this.throttled = false});
+
+  /// Turned away by a throttle (429), which passes, rather than refused for
+  /// what was asked, which does not: Duet's meetings are tried again after
+  /// one and given up after the other.
+  final bool throttled;
 }

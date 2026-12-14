@@ -178,6 +178,16 @@ abstract class MailNotifier {
     required String payload,
   });
 
+  /// A word about a meeting Duet asked for, shown now: added to the
+  /// calendar, or not. [colour] is its account's, where it has one. A tap
+  /// opens [payload], the calendar on the meeting's day. Never throws.
+  Future<void> showMeetingNotice({
+    required int id,
+    required String title,
+    required String body,
+    required String payload,
+    int? colour,
+  });
 }
 
 /// Records instead of posting. Used by the tests and by the browser preview,
@@ -305,6 +315,21 @@ class FakeMailNotifier implements MailNotifier {
         (at: at, title: title, body: body, lines: lines, payload: payload);
     return true;
   }
+
+  /// The words about Duet's meetings shown, in order.
+  final List<({int id, String title, String body, String payload, int? colour})>
+      notices = [];
+
+  @override
+  Future<void> showMeetingNotice({
+    required int id,
+    required String title,
+    required String body,
+    required String payload,
+    int? colour,
+  }) async =>
+      notices.add(
+          (id: id, title: title, body: body, payload: payload, colour: colour));
 
   /// What a tapped notification carried. Set by a test; read once.
   String? launchPayload;

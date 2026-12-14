@@ -175,6 +175,19 @@ abstract final class UiStateKeys {
   /// both too, and read the same way.
   static const duetUploads = 'duet.uploads.v1';
 
+  /// The meetings Duet asks for (see `takeDuetMeetingsIfDue`): this
+  /// device's own name to the connector, a random one, which marks the
+  /// requests it has taken; and when it last asked. Written by the worker
+  /// and the app, so read with [UiStateStore.readFresh]. Not in the backup:
+  /// the name is this device's.
+  static const duetDevice = 'duet.device.v1';
+  static const duetMeetingsLastRun = 'duet.meetings-last-run.v1';
+
+  /// The phone's zone by its IANA name, as the app last heard it, for the
+  /// background, which cannot ask: Duet's meetings are set on its clock.
+  /// Not in the backup: it is this phone's.
+  static const deviceZone = 'device.zone.v1';
+
   /// How many days each Microsoft account's password lasts, by account id,
   /// where it is not `PasswordExpiry.defaultDays`; 0 for never. Not in the
   /// backup: the ids are this device's.

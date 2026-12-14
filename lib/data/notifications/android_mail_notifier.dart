@@ -537,6 +537,56 @@ class AndroidMailNotifier implements MailNotifier {
     await _plugin.cancel(id: id);
   }
 
+  /// What became of the meetings Duet asked for: a channel of its own, so
+  /// Android's settings can treat it apart from the reminders.
+  static const duetChannelId = 'mailtree.duet-meetings';
+  static const duetChannelName = 'Meetings from Duet';
+
+  @override
+  Future<void> showMeetingNotice({
+    required int id,
+    required String title,
+    required String body,
+    required String payload,
+    int? colour,
+  }) async {
+    try {
+      await ensureReady();
+      await _android?.createNotificationChannel(
+        const AndroidNotificationChannel(
+          duetChannelId,
+          duetChannelName,
+          description: 'Duet added a meeting to your calendar, or could not.',
+          importance: Importance.high,
+        ),
+      );
+      // On its account's colour, as a meeting's reminder is; the app's own
+      // where it has none.
+      final shade = colour ?? appColour;
+      await _plugin.show(
+        id: id,
+        title: title,
+        body: body,
+        payload: payload,
+        notificationDetails: NotificationDetails(
+          android: AndroidNotificationDetails(
+            duetChannelId,
+            duetChannelName,
+            icon: calendarIcon,
+            color: Color(shade),
+            largeIcon: await _badgeFor(shade, calendar: true),
+            importance: Importance.high,
+            priority: Priority.high,
+            category: AndroidNotificationCategory.event,
+            styleInformation: BigTextStyleInformation(body),
+          ),
+        ),
+      );
+    } catch (e) {
+      debugPrint('[myemail] duet meetings: notice not shown: $e');
+    }
+  }
+
   AndroidFlutterLocalNotificationsPlugin? get _android =>
       _plugin.resolvePlatformSpecificImplementation<
           AndroidFlutterLocalNotificationsPlugin>();
