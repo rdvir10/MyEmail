@@ -1,6 +1,8 @@
+import '../../data/duet/duet_meetings.dart';
 import '../../data/duet/duet_uploader.dart';
 import '../../data/calendar/phone_calendar_sync.dart';
-import '../../state/calendar_providers.dart' show askedAnswerProvider;
+import '../../state/calendar_providers.dart'
+    show askedAnswerProvider, deviceCalendarProvider;
 import '../../state/calendar_view_providers.dart'
     show
         calendarAccountsProvider,
@@ -486,6 +488,7 @@ class _AppShellState extends ConsumerState<AppShell>
     unawaited(_wakeSnoozed());
     unawaited(_syncPhoneCalendars());
     unawaited(_sendToDuet());
+    unawaited(_takeDuetMeetings());
     unawaited(ref.read(calendarKeeperProvider).keepUp());
     // Every six hours at most.
     unawaited(ref.read(passwordKeeperProvider).keepUp());
@@ -526,6 +529,7 @@ class _AppShellState extends ConsumerState<AppShell>
     unawaited(_wakeSnoozed());
     unawaited(_syncPhoneCalendars());
     unawaited(_sendToDuet());
+    unawaited(_takeDuetMeetings());
     // Every quarter hour at most.
     unawaited(ref.read(calendarKeeperProvider).keepUp());
     // Every six hours at most.
@@ -539,6 +543,39 @@ class _AppShellState extends ConsumerState<AppShell>
         ref.read(uiStateStoreProvider),
         ref.read(credentialStoreProvider),
       );
+
+  /// The meetings Duet asked for, added while the app is in front, every
+  /// minute at most; the background does it otherwise. The phone's zone is
+  /// asked here, and kept for the background, which cannot ask. A meeting
+  /// added is read back from its calendar, as after New meeting, and its
+  /// reminder set. Never throws.
+  Future<void> _takeDuetMeetings() async {
+    // Taken before the waits: the shell may be gone by the time a meeting
+    // is added.
+    final engine = ref.read(mailEngineProvider);
+    final ui = ref.read(uiStateStoreProvider);
+    final secrets = ref.read(credentialStoreProvider);
+    final notifier = ref.read(mailNotifierProvider);
+    final refresh = ref.read(calendarRefreshProvider.notifier);
+    final keeper = ref.read(calendarKeeperProvider);
+    String? zone;
+    try {
+      zone = await ref.read(deviceCalendarProvider).timeZoneId();
+    } catch (_) {
+      // Then the one kept, as the background has it.
+    }
+    await takeDuetMeetingsIfDue(
+      engine,
+      ui,
+      secrets,
+      notifier,
+      zone: zone,
+      afterAdding: (accountId) async {
+        refresh.now();
+        keeper.meetingMail(accountId);
+      },
+    );
+  }
 
   /// Microsoft calendars in the phone's calendar, brought up to date while
   /// the app is in front, every quarter hour at most; the background does

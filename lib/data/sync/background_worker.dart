@@ -16,6 +16,7 @@ import '../account_store.dart';
 import '../calendar/calendar_upkeep.dart';
 import '../calendar/internet_calendars.dart';
 import '../calendar/phone_calendar_sync.dart';
+import '../duet/duet_meetings.dart';
 import '../duet/duet_uploader.dart';
 import '../cache/mail_database.dart';
 import '../graph/graph_id_map.dart';
@@ -696,6 +697,30 @@ Future<void> keepCalendarAfterPass(
   return stepAfterMail('meeting reminders', keepUp());
 }
 
+/// After Duet's meetings were added to [accountId]'s calendar: it read
+/// again, as for meeting mail, so the meeting's reminder is set and the
+/// widget has it, and the app, if it is open, told, for the calendar
+/// screens it shows. One of the steps after the mail. Never throws.
+@visibleForTesting
+Future<void> readCalendarAfterDuet(
+  MailEngine engine,
+  UiStateStore uiState,
+  MailNotifier notifier,
+  String accountId, {
+  HomeScreenSurface? surface,
+  InternetCalendars? links,
+}) async {
+  await keepCalendarUpIfDue(
+    engine,
+    uiState,
+    notifier,
+    surface ?? homeScreenSurface(),
+    links: links ?? FileInternetCalendars(),
+    meetingMail: {accountId},
+  );
+  announceCalendarReadAgain({accountId});
+}
+
 /// The foreground modes: one worker that stays alive and loops, for as long
 /// as Android keeps its foreground service going.
 ///
@@ -807,6 +832,22 @@ Future<bool> _runLive(Map<String, dynamic>? inputData) async {
             liveEngine,
             PrefsUiStateStore(prefs),
             SecureCredentialStore(),
+          ),
+        );
+        // The meetings Duet asked for, at most every minute.
+        await stepAfterMail(
+          'duet meetings',
+          takeDuetMeetingsIfDue(
+            liveEngine,
+            PrefsUiStateStore(prefs),
+            SecureCredentialStore(),
+            notifier,
+            afterAdding: (accountId) => readCalendarAfterDuet(
+              liveEngine,
+              PrefsUiStateStore(prefs),
+              notifier,
+              accountId,
+            ),
           ),
         );
         await state.writeLastLivePass(DateTime.now());
@@ -998,6 +1039,22 @@ Future<bool> _runOnePass() async {
         engine,
         PrefsUiStateStore(prefs),
         SecureCredentialStore(),
+      ),
+    );
+    // Nor this, where Duet may add no meetings.
+    await stepAfterMail(
+      'duet meetings',
+      takeDuetMeetingsIfDue(
+        engine,
+        PrefsUiStateStore(prefs),
+        SecureCredentialStore(),
+        notifier,
+        afterAdding: (accountId) => readCalendarAfterDuet(
+          passEngine,
+          PrefsUiStateStore(prefs),
+          notifier,
+          accountId,
+        ),
       ),
     );
 
