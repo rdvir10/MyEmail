@@ -199,7 +199,7 @@ void main() {
       (tester) async {
     // Meetings from Duet on for an account signed in with Microsoft. The
     // connector is no real one, and the test's own web answers every
-    // request with a 400: no answer, as far as the pass can tell.
+    // request with a 400.
     final hadco = (await tester.runAsync(() => engine.addOAuthAccount(
           displayName: 'Hadco',
           emailAddress: 'rdvir@hadco-metal.com',
@@ -250,11 +250,9 @@ void main() {
     expect(ui.readString(UiStateKeys.duetMeetingsLastRun), isNotNull);
     expect(ui.readString(UiStateKeys.deviceZone), 'Asia/Jerusalem',
         reason: 'kept for the background');
-    expect(
-        DuetMeetingsStatus.from(
-                ui.readString(UiStateKeys.duetMeetingsStatus))
-            ?.heard,
-        'silent');
+    final status =
+        DuetMeetingsStatus.from(ui.readString(UiStateKeys.duetMeetingsStatus));
+    expect((status?.heard, status?.status), ('error', 400));
   });
 
   testWidgets('the list is read again from the cache', (tester) async {

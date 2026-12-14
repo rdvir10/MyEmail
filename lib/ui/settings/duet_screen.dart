@@ -168,6 +168,12 @@ class _DuetScreenState extends ConsumerState<DuetScreen> {
                 text: "The connector didn't answer · ${at(t)}",
                 ok: false,
               ),
+            DuetMeetingsStatus(heard: 'error', :final status, at: final t?) =>
+              (
+                text: 'The connector answered with an error '
+                    '(${status ?? 'unknown'}) · ${at(t)}',
+                ok: false,
+              ),
             DuetMeetingsStatus(heard: 'ok', added: final t?) => (
                 text: 'Last meeting added · ${at(t)}',
                 ok: true,

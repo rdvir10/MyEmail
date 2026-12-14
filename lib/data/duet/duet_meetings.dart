@@ -53,6 +53,7 @@ class DuetMeetingRequest {
     this.showAs,
     this.location,
     this.notes,
+    this.made,
   });
 
   /// The connector's id, 32 lowercase hex digits: what the result is
@@ -72,6 +73,10 @@ class DuetMeetingRequest {
   final String? location;
   final String? notes;
 
+  /// When Duet asked for it, as the connector says; null where it does not
+  /// say (one deployed before it did) or says something no time can be.
+  final DateTime? made;
+
   /// Read leniently, so a request with a field gone wrong is still
   /// reported as failed, with why. Null for one with no id, which cannot
   /// be reported at all.
@@ -87,6 +92,8 @@ class DuetMeetingRequest {
     // An empty name is none: the phone's own.
     final zone = text('timeZone')?.trim();
     final reminder = json['reminderMinutes'];
+    // Milliseconds since 1970, within the years a DateTime holds.
+    final made = json['made'];
     return DuetMeetingRequest(
       id: id,
       title: text('title') ?? '',
@@ -98,6 +105,9 @@ class DuetMeetingRequest {
       showAs: text('showAs'),
       location: text('location'),
       notes: text('notes'),
+      made: made is num && made.isFinite && made > 0 && made <= 8.64e15
+          ? DateTime.fromMillisecondsSinceEpoch(made.toInt(), isUtc: true)
+          : null,
     );
   }
 }
@@ -177,7 +187,9 @@ class DuetMeetings {
   static const handleFor = Duration(minutes: 8);
 
   /// How long a request may be held back by what passes before it is
-  /// reported failed: before the connector's day is up and it expires.
+  /// reported failed, from when it was asked for (`made`), or was first
+  /// seen here where that is sooner or not said: before the connector's
+  /// day is up and it expires.
   static const giveUpAfter = Duration(hours: 20);
 
   /// How long what became of a request is kept on the device: longer than
@@ -274,12 +286,14 @@ class DuetMeetings {
     var took = 0, added = 0, failed = 0;
     var made = false;
     String? heard;
+    int? answered;
     final results = <Map<String, Object?>>[];
     final seen = await _readSeen();
     try {
       final takenAt = _clock();
       final taken = await _take(client, base, key, device);
       heard = taken.heard;
+      answered = taken.status;
       final requests = taken.requests;
       took = requests.length;
       // Each one's first sight kept before anything is tried.
@@ -305,6 +319,7 @@ class DuetMeetings {
             'state': 'added',
             'when': _cut(record.when ?? '', whenChars),
           });
+          await _signedIn(account);
           continue;
         }
         final title =
@@ -326,10 +341,15 @@ class DuetMeetings {
           );
         }
 
-        // Held back by what passes: left for a later pass, unless it has
-        // been held back since it was first seen [giveUpAfter] ago.
+        // Held back by what passes: left for a later pass, unless it was
+        // asked for, or first seen here, [giveUpAfter] ago: whichever was
+        // first, so the word lands before the connector's day is up.
+        final since = switch (request.made) {
+          final asked? when asked.isBefore(record.first) => asked,
+          _ => record.first,
+        };
         Future<void> held(String cause, {bool signIn = false}) async {
-          if (now.difference(record.first) >= giveUpAfter) {
+          if (now.difference(since) >= giveUpAfter) {
             await refused("MyEmail couldn't add it for a day: $cause.");
             return;
           }
@@ -398,6 +418,7 @@ class DuetMeetings {
           await _keepSeen(seen, now);
           added++;
           made = true;
+          await _signedIn(account);
           results.add({
             'id': request.id,
             'state': 'added',
@@ -432,7 +453,9 @@ class DuetMeetings {
         await _report(client, base, key, device, results);
       }
       if (_given == null) client.close();
-      if (heard != null) await _keepStatus(heard, now, made: made);
+      if (heard != null) {
+        await _keepStatus(heard, now, made: made, status: answered);
+      }
     }
     // Left: taken, and neither added nor reported failed, so handed out
     // again once this device's time with them is up.
@@ -450,10 +473,11 @@ class DuetMeetings {
     );
   }
 
-  /// What the connector hands out, and how it answered ([heard], as
-  /// [DuetMeetingsStatus] has it): none where it would not answer, or
-  /// answered otherwise.
-  Future<({List<DuetMeetingRequest> requests, String heard})> _take(
+  /// What the connector hands out, and how it answered ([heard] and
+  /// [status], as [DuetMeetingsStatus] has them): none where it would not
+  /// answer, or answered otherwise.
+  Future<({List<DuetMeetingRequest> requests, String heard, int? status})>
+      _take(
     http.Client client,
     String base,
     String key,
@@ -465,14 +489,19 @@ class DuetMeetings {
     });
     if (response == null) {
       debugPrint('[myemail] duet meetings: the connector did not answer');
-      return (requests: const <DuetMeetingRequest>[], heard: 'silent');
+      return (
+        requests: const <DuetMeetingRequest>[],
+        heard: 'silent',
+        status: null,
+      );
     }
     if (response.statusCode != 200) {
       debugPrint('[myemail] duet meetings: the connector answered HTTP '
           '${response.statusCode}');
       return (
         requests: const <DuetMeetingRequest>[],
-        heard: response.statusCode == 401 ? 'key' : 'silent',
+        heard: response.statusCode == 401 ? 'key' : 'error',
+        status: response.statusCode,
       );
     }
     Object? json;
@@ -482,12 +511,19 @@ class DuetMeetings {
       json = null;
     }
     final list = json is Map ? json['requests'] : null;
-    if (list is! List) return (requests: const <DuetMeetingRequest>[], heard: 'ok');
+    if (list is! List) {
+      return (
+        requests: const <DuetMeetingRequest>[],
+        heard: 'ok',
+        status: 200,
+      );
+    }
     return (
       requests: [
         for (final item in list) ?DuetMeetingRequest.fromJson(item),
       ].take(perTake).toList(),
       heard: 'ok',
+      status: 200,
     );
   }
 
@@ -577,6 +613,17 @@ class DuetMeetings {
     );
   }
 
+  /// [account]'s notice that Duet's meetings wait for its sign-in taken
+  /// back: a meeting was made for it, so the sign-in works. Never throws.
+  Future<void> _signedIn(Account account) async {
+    try {
+      await notifier.cancelReminder(waitingNoticeId(account.id));
+    } catch (e) {
+      debugPrint('[myemail] duet meetings: notice not taken back: '
+          '${e.runtimeType}');
+    }
+  }
+
   /// What became of the requests this device has seen, as the device has
   /// it.
   Future<Map<String, _Seen>> _readSeen() async {
@@ -617,13 +664,14 @@ class DuetMeetings {
     }
   }
 
-  /// How the connector last answered ([heard]: "ok", "key" for the key
-  /// refused, "silent" for no answer), and when a meeting was last added,
-  /// for the Duet screen. Written only where it changes. Never throws.
+  /// How the connector last answered ([heard], as [DuetMeetingsStatus]
+  /// has it, and its [status]), and when a meeting was last added, for the
+  /// Duet screen. Written only where it changes. Never throws.
   Future<void> _keepStatus(
     String heard,
     DateTime now, {
     required bool made,
+    int? status,
   }) async {
     try {
       final before =
@@ -634,6 +682,7 @@ class DuetMeetings {
         UiStateKeys.duetMeetingsStatus,
         jsonEncode({
           'heard': heard,
+          if (heard == 'error') 'status': ?status,
           'at': now.toIso8601String(),
           'added': ?added?.toIso8601String(),
         }),
@@ -807,14 +856,21 @@ class _Seen {
 }
 
 /// What the Duet screen says of the meetings: how the connector answered
-/// the last ask ([heard]: "ok", "key" where it refused the upload key,
-/// "silent" where it did not answer) and when ([at]), and when this
-/// device last added one ([added]).
+/// the last ask ([heard]: "ok"; "key" where it refused the upload key, a
+/// 401; "error" for any other answer but 200, its HTTP [status] with it;
+/// "silent" where none came, no connection or no answer in time) and when
+/// ([at]), and when this device last added one ([added]).
 @immutable
 class DuetMeetingsStatus {
-  const DuetMeetingsStatus({required this.heard, this.at, this.added});
+  const DuetMeetingsStatus({
+    required this.heard,
+    this.status,
+    this.at,
+    this.added,
+  });
 
   final String heard;
+  final int? status;
   final DateTime? at;
   final DateTime? added;
 
@@ -826,6 +882,7 @@ class DuetMeetingsStatus {
       if (j is! Map) return null;
       return DuetMeetingsStatus(
         heard: '${j['heard'] ?? ''}',
+        status: j['status'] is int ? j['status'] as int : null,
         at: DateTime.tryParse('${j['at'] ?? ''}'),
         added: DateTime.tryParse('${j['added'] ?? ''}'),
       );

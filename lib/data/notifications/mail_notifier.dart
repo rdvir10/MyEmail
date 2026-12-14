@@ -278,6 +278,7 @@ class FakeMailNotifier implements MailNotifier {
     meetingReminders.remove(id);
     agendas.remove(id);
     dayReminders.remove(id);
+    showing.remove(id);
   }
 
   /// The meetings' reminders set and not taken back, by id.
@@ -320,6 +321,10 @@ class FakeMailNotifier implements MailNotifier {
   final List<({int id, String title, String body, String payload, int? colour})>
       notices = [];
 
+  /// Those still in the shade, by id: each in the place of any before it
+  /// of the same id, and gone once taken back.
+  final Map<int, ({String title, String body})> showing = {};
+
   @override
   Future<void> showMeetingNotice({
     required int id,
@@ -327,9 +332,11 @@ class FakeMailNotifier implements MailNotifier {
     required String body,
     required String payload,
     int? colour,
-  }) async =>
-      notices.add(
-          (id: id, title: title, body: body, payload: payload, colour: colour));
+  }) async {
+    notices.add(
+        (id: id, title: title, body: body, payload: payload, colour: colour));
+    showing[id] = (title: title, body: body);
+  }
 
   /// What a tapped notification carried. Set by a test; read once.
   String? launchPayload;

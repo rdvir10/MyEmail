@@ -94,9 +94,11 @@ Map<String, Object?> _request(
   String showAs = 'busy',
   String? location,
   String? notes,
+  DateTime? made,
 }) =>
     {
       'id': id,
+      'made': ?made?.millisecondsSinceEpoch,
       'title': title,
       'allDay': allDay,
       'start': start,
@@ -1049,13 +1051,43 @@ void main() {
       expect((await meetings().run()).left, 2);
       expect(notifier.notices, hasLength(2));
 
-      // Signed in again: added, and said.
+      expect(notifier.showing.keys, [DuetMeetings.waitingNoticeId(hadco.id)]);
+
+      // Signed in again: added, and said, and the word that it waits taken
+      // back.
       engine.failing.clear();
       now = now.add(const Duration(minutes: 11));
       waiting.add(_request(_id(1)));
       expect((await meetings().run()).added, 1);
       expect(notifier.notices.last.title, DuetMeetings.addedTitle);
       expect(notifier.notices.last.id, DuetMeetings.noticeId(_id(1)));
+      expect(notifier.showing.keys, [DuetMeetings.noticeId(_id(1))],
+          reason: 'no waiting notice left');
+    });
+
+    test('one reported added again from what was kept takes back the word '
+        'that meetings wait for a sign-in too', () async {
+      await switchOn();
+      // Added, and its report lost.
+      reportStatus = 0;
+      waiting.add(_request(_id(5)));
+      await meetings().run();
+      // Another then held up for a sign-in.
+      reportStatus = 200;
+      engine.failing['Review'] = const AuthenticationFailed('sign in');
+      now = now.add(const Duration(minutes: 6));
+      waiting.add(_request(_id(2), title: 'Review'));
+      await meetings().run();
+      expect(notifier.showing,
+          contains(DuetMeetings.waitingNoticeId(hadco.id)));
+
+      now = now.add(const Duration(minutes: 6));
+      waiting.add(_request(_id(5)));
+      final again = await meetings().run();
+      expect((again.added, again.made), (1, false));
+      expect(engine.meetings, hasLength(1));
+      expect(notifier.showing,
+          isNot(contains(DuetMeetings.waitingNoticeId(hadco.id))));
     });
 
     test('a zone the app is given by another name: the one MyEmail knows, '
@@ -1230,6 +1262,63 @@ void main() {
           ]);
     });
 
+    test('given up 20 hours after it was asked for where the connector says '
+        'when, and sooner than from first seen', () async {
+      await switchOn();
+      engine.failing['Early'] =
+          const ConnectionFailed('Could not reach Microsoft.');
+      engine.failing['Unsaid'] =
+          const ConnectionFailed('Could not reach Microsoft.');
+      engine.failing['Ahead'] =
+          const ConnectionFailed('Could not reach Microsoft.');
+      final seen = now;
+      List<Map<String, Object?>> asked() => [
+            // Asked for six hours before this phone first saw it.
+            _request(_id(1),
+                title: 'Early',
+                made: seen.subtract(const Duration(hours: 6))),
+            // From a connector that does not say.
+            _request(_id(2), title: 'Unsaid'),
+            // Said to be later than first seen, by a clock ahead: first
+            // seen is sooner.
+            _request(_id(3),
+                title: 'Ahead', made: seen.add(const Duration(hours: 1))),
+          ];
+      waiting.addAll(asked());
+      expect((await meetings().run()).left, 3);
+
+      now = seen.add(const Duration(hours: 13, minutes: 50));
+      waiting.addAll(asked());
+      expect((await meetings().run()).left, 3);
+
+      now = seen.add(const Duration(hours: 14));
+      waiting.addAll(asked());
+      final early = await meetings().run();
+      expect((early.failed, early.left), (1, 2));
+      expect(reported().single['id'], _id(1));
+
+      now = seen.add(DuetMeetings.giveUpAfter);
+      waiting.addAll(asked().skip(1));
+      final rest = await meetings().run();
+      expect((rest.failed, rest.left), (2, 0));
+      expect(reported().map((r) => r['id']), [_id(1), _id(2), _id(3)]);
+    });
+
+    test("when it was asked for, as the connector says, or not", () {
+      DateTime? made(Object? value) => DuetMeetingRequest.fromJson(
+              {..._request(_id(1)), 'made': value})!
+          .made;
+      final at = DateTime.utc(2026, 12, 13, 7);
+      expect(made(at.millisecondsSinceEpoch), at);
+      expect(made(at.millisecondsSinceEpoch.toDouble()), at);
+      expect(made(null), isNull);
+      expect(made('yesterday'), isNull);
+      expect(made(-5), isNull);
+      expect(made(0), isNull);
+      expect(made(1e20), isNull);
+      expect(DuetMeetingRequest.fromJson(_request(_id(1)))!.made, isNull);
+    });
+
     test('added before and its report lost: reported again from what was '
         'kept, neither made nor told again', () async {
       await switchOn();
@@ -1338,11 +1427,18 @@ void main() {
       await meetings().run();
       expect(status()?.at, added);
 
+      // An answer, but not the one asked for.
       takeStatus = 503;
       now = now.add(const Duration(minutes: 6));
       await meetings().run();
-      expect((status()?.heard, status()?.at, status()?.added),
-          ('silent', now, added));
+      expect((status()?.heard, status()?.status, status()?.at, status()?.added),
+          ('error', 503, now, added));
+
+      takeStatus = 0;
+      now = now.add(const Duration(minutes: 6));
+      await meetings().run();
+      expect((status()?.heard, status()?.status, status()?.added),
+          ('silent', null, added));
     });
 
     test('the last ask, as the app and the worker each see it through '
@@ -1614,6 +1710,7 @@ void main() {
     for (final (heard, said, ok) in [
       ('key', 'The connector refused the upload key · ', false),
       ('silent', "The connector didn't answer · ", false),
+      ('error', 'The connector answered with an error (503) · ', false),
       ('ok', 'Last meeting added · ', true),
     ]) {
       testWidgets('under Meetings from Duet, one line of the last ask: '
@@ -1634,6 +1731,7 @@ void main() {
           UiStateKeys.duetMeetingsStatus,
           jsonEncode({
             'heard': heard,
+            if (heard == 'error') 'status': 503,
             'at': at.toIso8601String(),
             if (heard == 'ok') 'added': at.toIso8601String(),
           }),
