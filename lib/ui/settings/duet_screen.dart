@@ -73,6 +73,10 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
   /// done on it.
   DuetTrouble? _trouble;
 
+  /// The accounts on the record of what is on the connector: one no longer
+  /// sent is a clear still waiting. Read with [_trouble].
+  Set<String> _onRecord = const {};
+
   @override
   void initState() {
     super.initState();
@@ -166,11 +170,15 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
   }
 
   Future<void> _readTrouble() async {
-    final trouble = await DuetUploader.trouble(
-      ref.read(uiStateStoreProvider),
-      ref.read(credentialStoreProvider),
-    );
-    if (mounted) setState(() => _trouble = trouble);
+    final ui = ref.read(uiStateStoreProvider);
+    final trouble =
+        await DuetUploader.trouble(ui, ref.read(credentialStoreProvider));
+    final onRecord = await DuetUploader.accountsOnRecord(ui);
+    if (!mounted) return;
+    setState(() {
+      _trouble = trouble;
+      _onRecord = onRecord;
+    });
   }
 
   /// The key in the field kept (see [DuetUploader.keepKey]): on Done, on
@@ -233,6 +241,8 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
       if (anyway != true || !mounted) return;
     }
     await _uploader.removeKey();
+    // Still on the connector: the accounts still sent, switched on.
+    final left = await DuetUploader.accountsOnRecord(_uploader.ui);
     if (!mounted) return;
     unawaited(_readTrouble());
     setState(() {
@@ -244,11 +254,13 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
       ..showSnackBar(SnackBar(
         persist: false,
         content: Text(switch (cleared) {
+          (waiting: _, problem: _?) => 'Upload key removed. What was not '
+              'cleared stays on your connector.',
+          _ when left.isNotEmpty => 'Upload key removed. What was sent is '
+              'still on your connector: to clear it, put the key back and '
+              'switch Duet off.',
           (waiting: 0, problem: _) => 'Upload key removed.',
-          (waiting: _, problem: null) =>
-            'Cleared from your connector, and the upload key removed.',
-          _ => 'Upload key removed. What was not cleared stays on your '
-              'connector.',
+          _ => 'Cleared from your connector, and the upload key removed.',
         }),
       ));
   }
@@ -338,6 +350,9 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
         '${formatDay(t)}, ${formatClock(t, use24h: use24h)}';
     final status = _status;
     final trouble = _trouble;
+    // A clear still waiting: an account on the connector no longer sent.
+    final clearWaiting = _onRecord.any(
+        (id) => !settings.enabled || !settings.accounts.contains(id));
     // Not before the kept key is in the field: Send now keeps the field
     // first, and one tapped at once used to put nothing in the kept key's
     // place.
@@ -512,7 +527,17 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
               ),
             ),
           // While it lasts, what the checks do about it.
-          if (trouble != null && settings.enabled)
+          if (_keyLoaded && _storedKey == null && clearWaiting)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+              child: Text(
+                'Not yet cleared from your connector. Put the upload key '
+                'back to clear it.',
+                key: const ValueKey('duet-not-cleared'),
+                style: TextStyle(color: theme.colorScheme.error),
+              ),
+            ),
+          if (trouble != null && (settings.enabled || clearWaiting))
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
               child: Text(
@@ -536,8 +561,11 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
               'An account unticked or removed is cleared from the connector '
               'at the next check. Switched off, everything sent is cleared at '
               'the next check, or at once with Send now, and this then says '
-              'Cleared from your connector. Clearing needs the upload key, so '
-              'Remove key clears what is waiting before it removes the key. '
+              'Cleared from your connector. While the connector refuses the '
+              'key, checks leave it alone, and while it fails they try less '
+              'often; Send now always tries at once. Clearing needs the '
+              'upload key, so Remove key clears what is waiting before it '
+              'removes the key. '
               'An account set to the last day only (Hadco) sends that day, '
               'and each message is removed once Duet has read it, or after a '
               'day. Claude reads them only with the connector key, set in '

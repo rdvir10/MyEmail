@@ -2168,10 +2168,15 @@ void main() {
           'failures': 1,
         }),
       );
+      // A key kept: with none, a clear waiting is not cleared either.
+      final secrets = MemoryCredentialStore();
+      await secrets.writeSecret(
+          DuetUploader.keyName, 'abcd-efgh-jkmn-pqrs-tuvw-xyz2');
       Future<String> row(DuetSettings settings) async {
         await ui.writeString(UiStateKeys.duet, settings.toJson());
         final c = ProviderContainer(overrides: [
           uiStateStoreProvider.overrideWithValue(ui),
+          credentialStoreProvider.overrideWithValue(secrets),
           mailEngineProvider.overrideWithValue(SampleMailEngine()),
         ]);
         addTearDown(c.dispose);
@@ -2359,6 +2364,119 @@ void main() {
       expect(find.byType(DuetScreen), findsOneWidget);
     });
 
+    /// Settings, Claude (Duet) on with Personal ticked and a key kept, its
+    /// connector answering [status] (as it is when asked), through Settings
+    /// when [settings], or alone.
+    Future<ProviderContainer> duetOn(
+      WidgetTester tester, {
+      required int Function() status,
+      bool settings = false,
+    }) async {
+      tester.view.physicalSize = const Size(800, 2000);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final engine = SampleMailEngine();
+      await tester.runAsync(() async {
+        final folders = await engine.loadFolders('acct-personal');
+        await engine.loadMessages(
+            folders.firstWhere((f) => f.role == FolderRole.inbox).id);
+      });
+      final ui = MemoryUiStateStore();
+      await ui.writeString(
+        UiStateKeys.duet,
+        const DuetSettings(enabled: true, accounts: {'acct-personal'})
+            .toJson(),
+      );
+      final secrets = MemoryCredentialStore();
+      await secrets.writeSecret(
+          DuetUploader.keyName, 'abcd-efgh-jkmn-pqrs-tuvw-xyz2');
+      final c = ProviderContainer(overrides: [
+        uiStateStoreProvider.overrideWithValue(ui),
+        credentialStoreProvider.overrideWithValue(secrets),
+        mailEngineProvider.overrideWithValue(engine),
+        duetUploaderProvider.overrideWith((ref) => DuetUploader(
+              engine: engine,
+              ui: ui,
+              secrets: secrets,
+              client: MockClient(
+                  (_) async => http.Response('{}', status())),
+            )),
+      ]);
+      addTearDown(c.dispose);
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: c,
+        child: MaterialApp(
+            home: settings ? const SettingsScreen() : const DuetScreen()),
+      ));
+      await tester.pumpAndSettle();
+      return c;
+    }
+
+    Future<void> tapAndWait(WidgetTester tester, Finder button) async {
+      await tester.ensureVisible(button);
+      await tester.tap(button);
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 300)));
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('Remove key while on, then switched off: not cleared, said '
+        'here and in Settings, with what to do', (tester) async {
+      await duetOn(tester, status: () => 200, settings: true);
+      await tester.tap(find.text('Claude (Duet)'));
+      await tester.pumpAndSettle();
+      await tapAndWait(tester, find.byKey(const ValueKey('duet-send')));
+
+      await tapAndWait(tester, find.byKey(const ValueKey('duet-remove-key')));
+      expect(
+          find.text('Upload key removed. What was sent is still on your '
+              'connector: to clear it, put the key back and switch Duet '
+              'off.'),
+          findsOneWidget);
+      await tapAndWait(tester, find.byKey(const ValueKey('duet-on')));
+      final line = find.byKey(const ValueKey('duet-not-cleared'));
+      await tester.ensureVisible(line);
+      expect(tester.widget<Text>(line).data,
+          'Not yet cleared from your connector. Put the upload key back to '
+          'clear it.');
+
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(
+          find.descendant(
+            of: find.ancestor(
+              of: find.text('Claude (Duet)'),
+              matching: find.byType(ListTile),
+            ),
+            matching: find.text('Off. Not yet cleared from your connector'),
+          ),
+          findsOneWidget);
+    });
+
+    testWidgets('switched off with a clear that failed, the Duet screen says '
+        'what the checks do about it, and its footer is true',
+        (tester) async {
+      var status = 200;
+      await duetOn(tester, status: () => status);
+      await tapAndWait(tester, find.byKey(const ValueKey('duet-send')));
+      status = 503;
+      await tapAndWait(tester, find.byKey(const ValueKey('duet-on')));
+      await tapAndWait(tester, find.byKey(const ValueKey('duet-send')));
+      expect(find.textContaining('The connector refused it (HTTP 503).'),
+          findsOneWidget);
+      final line = find.byKey(const ValueKey('duet-trouble'));
+      await tester.ensureVisible(line);
+      expect(tester.widget<Text>(line).data,
+          'Checks try again less often until the connector answers, up to '
+          'once an hour. Send now tries at once.');
+      expect(
+          find.textContaining('While the connector refuses the key, checks '
+              'leave it alone, and while it fails they try less often; Send '
+              'now always tries at once.'),
+          findsOneWidget);
+    });
+
     testWidgets('with nothing waiting, Remove key just removes it (#8)',
         (tester) async {
       final requests = <http.Request>[];
@@ -2375,7 +2493,13 @@ void main() {
       await tester.pumpAndSettle();
       expect(requests, isEmpty);
       expect(await keptKey(tester, secrets), isNull);
-      expect(find.text('Upload key removed.'), findsOneWidget);
+      // Personal is still sent, so still on the connector: said, with what
+      // to do.
+      expect(
+          find.text('Upload key removed. What was sent is still on your '
+              'connector: to clear it, put the key back and switch Duet '
+              'off.'),
+          findsOneWidget);
     });
   });
 }

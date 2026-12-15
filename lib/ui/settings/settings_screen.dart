@@ -214,6 +214,9 @@ class _DuetRowState extends ConsumerState<_DuetRow> {
   /// The accounts on the record of what is on the connector.
   Set<String> _onRecord = const {};
 
+  /// Whether an upload key is kept; true where it cannot be read.
+  bool _hasKey = true;
+
   @override
   void initState() {
     super.initState();
@@ -222,13 +225,23 @@ class _DuetRowState extends ConsumerState<_DuetRow> {
 
   Future<void> _read() async {
     final ui = ref.read(uiStateStoreProvider);
-    final trouble =
-        await DuetUploader.trouble(ui, ref.read(credentialStoreProvider));
+    final secrets = ref.read(credentialStoreProvider);
+    final trouble = await DuetUploader.trouble(ui, secrets);
     final onRecord = await DuetUploader.accountsOnRecord(ui);
+    var hasKey = true;
+    try {
+      hasKey = (await secrets.readSecret(DuetUploader.keyName))
+              ?.trim()
+              .isNotEmpty ??
+          false;
+    } catch (e) {
+      debugPrint('[myemail] duet: key not read: ${e.runtimeType}');
+    }
     if (!mounted) return;
     setState(() {
       _trouble = trouble;
       _onRecord = onRecord;
+      _hasKey = hasKey;
     });
   }
 
@@ -248,9 +261,10 @@ class _DuetRowState extends ConsumerState<_DuetRow> {
     final meetings = duet.meetingsAccountId == null
         ? ''
         : ', and meetings from Duet';
-    // A clear still waiting, its last try failed: on the record, no longer
-    // sent, and the connector refusing or failing.
-    final notCleared = _trouble != null &&
+    // A clear still waiting that cannot be done for now: on the record, no
+    // longer sent, and its last try failed (the connector refusing or
+    // failing), or no key to try with.
+    final notCleared = (_trouble != null || !_hasKey) &&
         _onRecord.any((id) => !duet.enabled || !duet.accounts.contains(id));
     const notYet = '. Not yet cleared from your connector';
     return _Row(
