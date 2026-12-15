@@ -174,7 +174,8 @@ class DuetUploader {
     final now = _clock();
     final last =
         DateTime.tryParse(await _readNow(UiStateKeys.duetLastRun) ?? '');
-    final wait = force ? every : await _waitAfterFailures(every);
+    final wait =
+        force ? every : await _waitAfterFailures(every, settings.server);
     if (!force && last != null && now.difference(last) < wait && !now.isBefore(last)) {
       return (ran: false, sent: 0, line: '');
     }
@@ -404,12 +405,28 @@ class DuetUploader {
   /// address and the key as the connector reads it ([typedKey]). Another
   /// address is another connector, which may take the key.
   static Future<String> keyMark(String key, String server) async {
-    final address = server.trim().replaceAll(RegExp(r'/+$'), '');
-    final hash =
-        await Sha256().hash(utf8.encode('$address\n${typedKey(key)}'));
+    final hash = await Sha256()
+        .hash(utf8.encode('${_connectorAt(server)}\n${typedKey(key)}'));
     return [
       for (final b in hash.bytes.take(8)) b.toRadixString(16).padLeft(2, '0'),
     ].join();
+  }
+
+  /// [server] as one connector's address, however it is written.
+  static String _connectorAt(String server) =>
+      server.trim().replaceAll(RegExp(r'/+$'), '');
+
+  /// The record of the connector failing, where it is of the one at
+  /// [server]: another address is another connector, whose checks need not
+  /// wait. One that does not say (none written before it did) is taken as
+  /// of [server].
+  static Future<Map<Object?, Object?>?> _failingAt(
+    UiStateStore ui,
+    String server,
+  ) async {
+    final failing = await _readRecord(ui, UiStateKeys.duetFailing);
+    final at = failing?['server'];
+    return at is String && at != _connectorAt(server) ? null : failing;
   }
 
   /// The connector's address as Settings, Claude (Duet) has it now.
@@ -500,7 +517,7 @@ class DuetUploader {
           since: DateTime.tryParse('${refused['at']}') ?? DateTime.now(),
         );
       }
-      final failing = await _readRecord(ui, UiStateKeys.duetFailing);
+      final failing = await _failingAt(ui, await _serverNow(ui));
       final since = DateTime.tryParse('${failing?['since']}');
       if (failing == null || since == null) return null;
       final status = failing['status'];
@@ -542,7 +559,8 @@ class DuetUploader {
       return;
     }
     if (heard.failed) {
-      final failing = await _readRecord(ui, UiStateKeys.duetFailing);
+      // Counted again from none at another address.
+      final failing = await _failingAt(ui, server);
       final failures = failing?['failures'];
       await ui.writeString(
         UiStateKeys.duetFailing,
@@ -552,6 +570,7 @@ class DuetUploader {
               : failing!['since'],
           'failures': (failures is int ? failures : 0) + 1,
           'status': ?heard.status,
+          'server': _connectorAt(server),
         }),
       );
       return;
@@ -563,10 +582,11 @@ class DuetUploader {
     }
   }
 
-  /// How long a routine pass waits since the last: [every], doubled at
-  /// each pass in a row that failed, up to [longestWait].
-  Future<Duration> _waitAfterFailures(Duration every) async {
-    final failing = await _readRecord(ui, UiStateKeys.duetFailing);
+  /// How long a routine pass to the connector at [server] waits since the
+  /// last: [every], doubled at each pass in a row that failed there, up to
+  /// [longestWait]. Its address put right, a check need not wait.
+  Future<Duration> _waitAfterFailures(Duration every, String server) async {
+    final failing = await _failingAt(ui, server);
     final failures = failing?['failures'];
     if (failures is! int || failures < 1) return every;
     var wait = every;

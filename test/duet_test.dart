@@ -1621,6 +1621,43 @@ void main() {
       expect(await pass(const Duration(minutes: 5, seconds: 1)), isTrue);
     });
 
+    test('the connector failing: its address put right, the next check does '
+        'not wait', () async {
+      await switchOn(
+          const DuetSettings(enabled: true, accounts: {'acct-personal'}));
+      status = 503;
+      await uploader().run();
+      now = now.add(const Duration(minutes: 10));
+      await uploader().run();
+      expect((await DuetUploader.trouble(ui, secrets))?.status, 503);
+      // Two failed: the next routine check waits twenty minutes.
+      now = now.add(const Duration(minutes: 6));
+      expect((await uploader().run()).ran, isFalse);
+
+      await ui.writeString(
+        UiStateKeys.duet,
+        const DuetSettings(
+          enabled: true,
+          server: 'https://other.example',
+          accounts: {'acct-personal'},
+        ).toJson(),
+      );
+      expect(await DuetUploader.trouble(ui, secrets), isNull,
+          reason: 'nothing known yet of the connector there');
+      status = 200;
+      final from = requests.length;
+      expect((await uploader().run()).ran, isTrue);
+      expect(requests.length, greaterThan(from));
+      expect(requests.last.url.host, 'other.example');
+
+      // Failing there too: counted from one, so ten minutes.
+      status = 503;
+      now = now.add(const Duration(minutes: 6));
+      await uploader().run();
+      now = now.add(const Duration(minutes: 10));
+      expect((await uploader().run()).ran, isTrue);
+    });
+
     test('a refused key or no connection is said, and nothing counted sent',
         () async {
       await switchOn(const DuetSettings(enabled: true, accounts: {'acct-personal'}));
