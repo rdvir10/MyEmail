@@ -40,7 +40,8 @@ class DuetScreen extends ConsumerStatefulWidget {
   ConsumerState<DuetScreen> createState() => _DuetScreenState();
 }
 
-class _DuetScreenState extends ConsumerState<DuetScreen> {
+class _DuetScreenState extends ConsumerState<DuetScreen>
+    with WidgetsBindingObserver {
   late final TextEditingController _server = TextEditingController(
     text: ref.read(duetSettingsProvider).server,
   );
@@ -58,6 +59,9 @@ class _DuetScreenState extends ConsumerState<DuetScreen> {
   /// providers can no longer be read.
   late final DuetUploader _uploader;
 
+  /// Back taken, the key typed being kept first: see [build].
+  bool _leaving = false;
+
   /// The last pass's line, and when.
   ({String line, DateTime? at, bool ok})? _status;
 
@@ -72,6 +76,7 @@ class _DuetScreenState extends ConsumerState<DuetScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _status = _readStatus();
     // The worker's last pass too, which this copy of the settings did not
     // see: it writes through its own.
@@ -108,11 +113,39 @@ class _DuetScreenState extends ConsumerState<DuetScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     // A key typed and not yet kept, kept as the screen closes.
     unawaited(_saveTyped());
     _server.dispose();
     _key.dispose();
     super.dispose();
+  }
+
+  /// A key typed and not yet kept, kept as the app leaves the front: an
+  /// app swiped away or stopped there never closes the screen.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed ||
+        state == AppLifecycleState.detached) {
+      return;
+    }
+    unawaited(_saveTyped().then((_) {
+      if (mounted) setState(() {});
+    }));
+  }
+
+  /// Back with a key typed and not yet kept: kept first, then the screen
+  /// closed, so Settings reads what is wrong with sending with it kept.
+  /// Kept only as the screen closed, it was kept after Settings had read.
+  Future<void> _keepThenLeave() async {
+    if (_leaving) return;
+    _leaving = true;
+    try {
+      await _saveTyped();
+    } catch (e) {
+      debugPrint('[myemail] duet: key not kept: ${e.runtimeType}');
+    }
+    if (mounted) Navigator.of(context).pop();
   }
 
   ({String line, DateTime? at, bool ok})? _readStatus() => _statusFrom(
@@ -334,7 +367,7 @@ class _DuetScreenState extends ConsumerState<DuetScreen> {
               ),
             _ => null,
           };
-    return Scaffold(
+    final page = Scaffold(
       appBar: AppBar(title: const Text('Claude (Duet)'), centerTitle: false),
       body: ListView(
         padding: const EdgeInsets.only(bottom: 24),
@@ -575,6 +608,14 @@ class _DuetScreenState extends ConsumerState<DuetScreen> {
             ),
         ],
       ),
+    );
+    return PopScope<Object?>(
+      // Back waits only while there is a key to keep.
+      canPop: !_keyLoaded || !_typedOther,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _keepThenLeave();
+      },
+      child: page,
     );
   }
 }

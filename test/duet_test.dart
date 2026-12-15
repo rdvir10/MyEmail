@@ -2254,6 +2254,111 @@ void main() {
           'abcd-efgh-jkmn-pqrs-tuvw-xyz2');
     });
 
+    testWidgets('a new key typed, then Back: Settings reads what is wrong '
+        'with the new key kept', (tester) async {
+      tester.view.physicalSize = const Size(800, 2000);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final engine = SampleMailEngine();
+      await tester.runAsync(() async {
+        final folders = await engine.loadFolders('acct-personal');
+        await engine.loadMessages(
+            folders.firstWhere((f) => f.role == FolderRole.inbox).id);
+      });
+      final ui = MemoryUiStateStore();
+      await ui.writeString(
+        UiStateKeys.duet,
+        const DuetSettings(enabled: true, accounts: {'acct-personal'})
+            .toJson(),
+      );
+      final secrets = MemoryCredentialStore();
+      await secrets.writeSecret(
+          DuetUploader.keyName, 'abcd-efgh-jkmn-pqrs-tuvw-xyz2');
+      // A routine pass: the key refused.
+      await tester.runAsync(() => DuetUploader(
+            engine: engine,
+            ui: ui,
+            secrets: secrets,
+            client: MockClient((_) async => http.Response('{}', 401)),
+          ).run());
+      final c = ProviderContainer(overrides: [
+        uiStateStoreProvider.overrideWithValue(ui),
+        credentialStoreProvider.overrideWithValue(secrets),
+        mailEngineProvider.overrideWithValue(engine),
+      ]);
+      addTearDown(c.dispose);
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: c,
+        child: const MaterialApp(home: SettingsScreen()),
+      ));
+      await tester.pumpAndSettle();
+      String row() => tester
+          .widgetList<Text>(find.descendant(
+            of: find.ancestor(
+              of: find.text('Claude (Duet)'),
+              matching: find.byType(ListTile),
+            ),
+            matching: find.byType(Text),
+          ))
+          .last
+          .data!;
+      expect(row(), 'The connector refused the upload key');
+
+      await tester.tap(find.text('Claude (Duet)'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+          find.byKey(const ValueKey('duet-key')), 'bcde-fghj-kmnp-qrst-uvwx-yz23');
+      await tester.pump();
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(find.byType(DuetScreen), findsNothing);
+      expect(row(), 'One Inbox sent to your connector');
+      expect(
+          await tester.runAsync<String?>(
+              () => secrets.readSecret(DuetUploader.keyName)),
+          'bcde-fghj-kmnp-qrst-uvwx-yz23');
+    });
+
+    testWidgets('a key typed is kept as the app leaves the front, which may '
+        'never close the screen', (tester) async {
+      tester.view.physicalSize = const Size(1000, 1600);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final secrets = MemoryCredentialStore();
+      final c = ProviderContainer(overrides: [
+        uiStateStoreProvider.overrideWithValue(MemoryUiStateStore()),
+        credentialStoreProvider.overrideWithValue(secrets),
+        mailEngineProvider.overrideWithValue(SampleMailEngine()),
+      ]);
+      addTearDown(c.dispose);
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: c,
+        child: const MaterialApp(home: DuetScreen()),
+      ));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+          find.byKey(const ValueKey('duet-key')), 'abcd-efgh-jkmn-pqrs-tuvw-xyz2');
+      await tester.pump();
+
+      final binding = tester.binding;
+      addTearDown(() {
+        binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+        binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+        binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      });
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await tester.pumpAndSettle();
+      expect(
+          await tester.runAsync<String?>(
+              () => secrets.readSecret(DuetUploader.keyName)),
+          'abcd-efgh-jkmn-pqrs-tuvw-xyz2');
+      expect(find.byType(DuetScreen), findsOneWidget);
+    });
+
     testWidgets('with nothing waiting, Remove key just removes it (#8)',
         (tester) async {
       final requests = <http.Request>[];
