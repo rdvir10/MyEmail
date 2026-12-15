@@ -2694,5 +2694,41 @@ void main() {
       expect(remove, findsOneWidget);
       expect(await keptKey(tester, secrets), 'abcd-efgh-jkmn-pqrs-tuvw-xyz2');
     });
+
+    testWidgets('the keyboard is told not to learn or offer the key, shown or '
+        'hidden, nor the address (#22)', (tester) async {
+      await duetOn(tester, status: () => 200);
+      /// What the keyboard was last told of the field it types in.
+      Map<String, dynamic> told() => tester.testTextInput.setClientArgs!;
+      void learnsNothing(String field) {
+        expect(
+          (
+            told()['enableIMEPersonalizedLearning'],
+            told()['autocorrect'],
+            told()['enableSuggestions'],
+          ),
+          (false, false, false),
+          reason: field,
+        );
+      }
+
+      await tester.tap(find.byKey(const ValueKey('duet-key')));
+      await tester.pump();
+      expect(told()['obscureText'], isTrue);
+      learnsNothing('the key, hidden');
+
+      // Show the key: told again, as plain text.
+      await tester.tap(find.byTooltip('Show the key'));
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('duet-key')));
+      await tester.pump();
+      expect(told()['obscureText'], isFalse);
+      learnsNothing('the key, shown');
+
+      await tester.tap(find.byKey(const ValueKey('duet-server')));
+      await tester.pump();
+      expect(told()['inputType'], containsPair('name', 'TextInputType.url'));
+      learnsNothing('the address');
+    });
   });
 }

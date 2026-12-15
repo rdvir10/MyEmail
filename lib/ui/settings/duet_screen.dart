@@ -450,7 +450,11 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
               key: const ValueKey('duet-server'),
               controller: _server,
               keyboardType: TextInputType.url,
+              // Nothing for the keyboard to learn or offer: an address
+              // typed once, and nobody else's.
               autocorrect: false,
+              enableSuggestions: false,
+              enableIMEPersonalizedLearning: false,
               decoration: const InputDecoration(labelText: 'Connector address'),
               onChanged: notifier.setServer,
             ),
@@ -461,8 +465,11 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
               key: const ValueKey('duet-key'),
               controller: _key,
               obscureText: !_showKey,
+              // Shown or hidden, the keyboard never learns the key, nor
+              // offers it again: shown, it is ordinary text to it.
               autocorrect: false,
               enableSuggestions: false,
+              enableIMEPersonalizedLearning: false,
               textCapitalization: TextCapitalization.characters,
               textInputAction: TextInputAction.done,
               decoration: InputDecoration(
