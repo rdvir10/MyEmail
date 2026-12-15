@@ -490,7 +490,10 @@ class _Engine extends SampleMailEngine {
       Uint8List.fromList([137, 80, 78, 71]);
 
   @override
-  Future<void> sendDraft(Draft draft) async => sent.add(draft);
+  Future<void> sendDraft(
+    Draft draft, {
+    void Function()? onAccepted,
+  }) async => sent.add(draft);
 
   @override
   Future<List<MailFolder>> loadFolders(String accountId) async {

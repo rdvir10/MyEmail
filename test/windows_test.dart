@@ -868,7 +868,7 @@ class _HeldEngine extends SampleMailEngine {
   bool refuseSends = false;
 
   @override
-  Future<void> sendDraft(Draft draft) async {
+  Future<void> sendDraft(Draft draft, {void Function()? onAccepted}) async {
     if (refuseSends) throw const SendFailed('The server said no.');
     sent.add(draft);
   }

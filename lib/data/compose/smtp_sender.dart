@@ -510,6 +510,7 @@ class SmtpSender {
 
   Future<void> send(em.MimeMessage message) async {
     final client = em.SmtpClient('myemail', isLogEnabled: isLogEnabled);
+    var accepted = false;
     try {
       try {
         // Limited here too. enough_mail's own limit ends at the socket and
@@ -608,10 +609,19 @@ class SmtpSender {
           '${response.message ?? response.code}',
         );
       }
+      accepted = true;
     } on em.SmtpException catch (e) {
       throw SendFailed('Sending failed: ${e.message ?? e.toString()}');
     } finally {
-      await _hangUp(client);
+      // Once the server has the message, the goodbye is not waited for:
+      // it changes nothing, and on a slow connection it held "Message
+      // sent" back by up to its five seconds.
+      final hangingUp = _hangUp(client);
+      if (accepted) {
+        unawaited(hangingUp);
+      } else {
+        await hangingUp;
+      }
     }
   }
 

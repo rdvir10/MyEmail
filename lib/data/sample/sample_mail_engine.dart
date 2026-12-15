@@ -551,10 +551,16 @@ class SampleMailEngine
   }
 
   @override
-  Future<void> sendDraft(Draft draft) async {
+  Future<void> sendDraft(Draft draft, {void Function()? onAccepted}) async {
     await _latency();
     if (!draft.hasRecipients) {
       throw const SendFailed('Add at least one recipient.');
+    }
+    // Taken, as the real engine says it, before what follows.
+    try {
+      onAccepted?.call();
+    } catch (_) {
+      // What is told cannot make the send fail.
     }
     _markOriginals(draft);
     final sent = (_folders[draft.accountId] ?? const <MailFolder>[])

@@ -968,5 +968,8 @@ class _MeetingMail extends SampleMailEngine {
   }
 
   @override
-  Future<void> sendDraft(Draft draft) async => sentDrafts.add(draft);
+  Future<void> sendDraft(
+    Draft draft, {
+    void Function()? onAccepted,
+  }) async => sentDrafts.add(draft);
 }

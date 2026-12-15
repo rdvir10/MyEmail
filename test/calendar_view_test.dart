@@ -2217,7 +2217,10 @@ class _SendingEngine extends SampleMailEngine {
   final List<Draft> drafts = [];
 
   @override
-  Future<void> sendDraft(Draft draft) async => drafts.add(draft);
+  Future<void> sendDraft(
+    Draft draft, {
+    void Function()? onAccepted,
+  }) async => drafts.add(draft);
 }
 
 /// The sample engine with calendars holding only [shown], keeping the

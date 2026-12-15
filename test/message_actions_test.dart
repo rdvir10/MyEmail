@@ -463,7 +463,8 @@ class _RefusingEngine implements MailEngine {
       _inner.recoverMessages(accountId, ids);
 
   @override
-  Future<void> sendDraft(Draft draft) => _inner.sendDraft(draft);
+  Future<void> sendDraft(Draft draft, {void Function()? onAccepted}) =>
+      _inner.sendDraft(draft, onAccepted: onAccepted);
 
   @override
   Future<String?> saveDraft(Draft draft) => _inner.saveDraft(draft);

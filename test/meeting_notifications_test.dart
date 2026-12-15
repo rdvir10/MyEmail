@@ -1036,7 +1036,7 @@ class _InviteEngine extends SampleMailEngine {
   Future<void> Function(Draft draft)? sendWith;
 
   @override
-  Future<void> sendDraft(Draft draft) async {
+  Future<void> sendDraft(Draft draft, {void Function()? onAccepted}) async {
     if (sendWith case final send?) return send(draft);
     sent.add(draft);
   }

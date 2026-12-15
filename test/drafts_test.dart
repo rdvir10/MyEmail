@@ -1439,7 +1439,10 @@ class _SlowSend extends SampleMailEngine {
   final sending = Completer<void>();
 
   @override
-  Future<void> sendDraft(Draft draft) => sending.future;
+  Future<void> sendDraft(
+    Draft draft, {
+    void Function()? onAccepted,
+  }) => sending.future;
 }
 
 /// Has the folders and lists, and no connection for a body.

@@ -665,7 +665,13 @@ abstract class MailEngine {
   ///
   /// Throws [SendFailed] when the server refuses, [AuthenticationFailed] when
   /// it refuses the login, and [ConnectionFailed] when it cannot be reached.
-  Future<void> sendDraft(Draft draft);
+  ///
+  /// [onAccepted] is called once, as soon as the server has accepted the
+  /// message, before what follows (the copy in Drafts taken out, the marks,
+  /// a copy in Sent where one is needed), which the returned future still
+  /// waits for: so "Message sent" can be said without waiting on the rest.
+  /// Never called for a send that fails, and nothing after it throws.
+  Future<void> sendDraft(Draft draft, {void Function()? onAccepted});
 
   /// Put [draft] in the Drafts folder, replacing the copy it was opened from.
   ///

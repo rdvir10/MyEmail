@@ -500,7 +500,7 @@ class _Engine extends SampleMailEngine {
   Completer<void>? gate;
 
   @override
-  Future<void> sendDraft(Draft draft) async {
+  Future<void> sendDraft(Draft draft, {void Function()? onAccepted}) async {
     await gate?.future;
     sent.add(draft);
   }

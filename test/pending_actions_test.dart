@@ -675,7 +675,8 @@ class _StopDuring extends SampleMailEngine {
   }
 
   @override
-  Future<void> sendDraft(Draft draft) => _inner.sendDraft(draft);
+  Future<void> sendDraft(Draft draft, {void Function()? onAccepted}) =>
+      _inner.sendDraft(draft, onAccepted: onAccepted);
 }
 
 class _Failing extends SampleMailEngine {
@@ -692,12 +693,12 @@ class _Failing extends SampleMailEngine {
   }
 
   @override
-  Future<void> sendDraft(Draft draft) async {
+  Future<void> sendDraft(Draft draft, {void Function()? onAccepted}) async {
     sends++;
     onSend?.call();
     _check();
     if (sendFails) throw const SendFailed('refused');
-    return super.sendDraft(draft);
+    return super.sendDraft(draft, onAccepted: onAccepted);
   }
 
   @override

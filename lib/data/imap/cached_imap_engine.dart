@@ -43,6 +43,7 @@ import '../contacts/contact_sync.dart';
 import '../contacts/contact_sync_store.dart';
 import '../compose/graph_sender.dart';
 import '../compose/mime_parts.dart' show draftOnlyHeaders;
+import '../compose/send_timing.dart';
 import '../compose/smtp_sender.dart';
 import '../compose/thread_index.dart';
 import '../compose/reply_draft.dart' show escapeHtml;
@@ -3427,7 +3428,7 @@ class CachedImapEngine
   }
 
   @override
-  Future<void> sendDraft(Draft draft) async {
+  Future<void> sendDraft(Draft draft, {void Function()? onAccepted}) async {
     if (!draft.hasRecipients) {
       throw const SendFailed('Add at least one recipient.');
     }
@@ -3435,38 +3436,115 @@ class CachedImapEngine
           (a) => a.id == draft.accountId,
           orElse: () => throw StateError('Unknown account ${draft.accountId}'),
         );
-    final credentials = await _credentialsFor(account);
+    // Each part timed, and said in the log: a send that took ten seconds
+    // can then be read off the phone, and the slow part seen.
+    final timing = SendTiming(
+      _sendKind(account),
+      attachments: draft.attachments.length,
+    );
+    final em.MimeMessage message;
+    try {
+      final credentials = await timing.time(
+        'credentials',
+        () => _credentialsFor(account),
+      );
+      // Pictures kept in the HTML as data, a signature's logo above all, go
+      // out as parts of their own, which Gmail and Outlook show and a data:
+      // picture they do not. Here, so both routes below have it.
+      final outgoing = withPicturesAsParts(draft);
+      message = await timing.time(
+        'building',
+        () async => buildMimeMessage(draft: outgoing, account: account),
+      );
+      await _send(
+        account,
+        _timedTokens(credentials, timing),
+        message,
+        draft: outgoing,
+        timing: timing,
+      );
+    } catch (e) {
+      timing.failed(e);
+      rethrow;
+    }
+    timing.accepted();
 
-    // Pictures kept in the HTML as data, a signature's logo above all, go
-    // out as parts of their own, which Gmail and Outlook show and a data:
-    // picture they do not. Here, so both routes below have it.
-    final outgoing = withPicturesAsParts(draft);
-    final message = buildMimeMessage(draft: outgoing, account: account);
-    await _send(account, credentials, message, draft: outgoing);
+    // Said now: the rest is tidying up after a message that has gone, and
+    // waiting on it (the Drafts copy and the marks share Gmail's one IMAP
+    // connection with sync) made a send look as slow as all of it. What
+    // is told cannot make the send fail.
+    try {
+      onAccepted?.call();
+    } catch (e) {
+      debugPrint('[myemail] after a send was accepted: ${e.runtimeType}');
+    }
 
     // It is away, so the copy in Drafts is now a duplicate of sent mail.
-    await _dropPreviousDraft(draft.savedAs);
+    if (draft.savedAs != null) {
+      await timing.time(
+        'drafts copy',
+        () => _dropPreviousDraft(draft.savedAs),
+      );
+    }
 
     // Gmail and Graph file sent mail into Sent themselves, so appending
     // would leave two copies. The check is per provider for one that does
     // not.
     if (_needsSentCopy(account.provider)) {
-      final sentPath = await _folderPathForRole(account.id, FolderRole.sent);
-      if (sentPath != null) {
+      await timing.time('sent copy', () async {
+        final sentPath = await _folderPathForRole(account.id, FolderRole.sent);
+        if (sentPath == null) return;
         try {
           final t = await _transport(account.id);
           await t.appendMessage(sentPath, message.renderMessage());
         } catch (_) {
-          // The message is already away; failing to file a copy is not worth
-          // telling the user the send failed.
+          // The message is already away; failing to file a copy is not
+          // worth telling the user the send failed.
         }
-      }
+      });
     }
 
     // What it replied to or passed on, marked so the arrow shows beside it
     // here and in every other mail app.
-    await _markOriginals(draft);
+    if (_marksFor(draft)) {
+      await timing.time('marks', () => _markOriginals(draft));
+    }
+    timing.done();
   }
+
+  /// What sort of account [account] is, and which way its mail goes, for
+  /// the log of a send: no address.
+  String _sendKind(Account account) {
+    final shared = account.isShared ? ' shared' : '';
+    final route = account.provider == MailProvider.outlook &&
+            account.authMethod == AuthMethod.oauth &&
+            senderFactory == null
+        ? 'Graph'
+        : 'SMTP';
+    return '${account.provider.name}$shared over $route';
+  }
+
+  /// [credentials] with each token fetch timed, for the log of a send.
+  static MailCredentials _timedTokens(
+    MailCredentials credentials,
+    SendTiming timing,
+  ) =>
+      switch (credentials) {
+        OAuthCredentials(:final accessToken) => OAuthCredentials(
+            ({bool force = false}) => timing.time(
+              SendTiming.token,
+              () => accessToken(force: force),
+            ),
+          ),
+        _ => credentials,
+      };
+
+  /// Whether [draft] has anything to mark once it is away: what it replied
+  /// to or forwarded, or a message it carries whole.
+  static bool _marksFor(Draft draft) =>
+      (draft.originalMessageId != null &&
+          draft.kind != ComposeKind.newMessage) ||
+      draft.attachments.any((a) => a.forwardedMessageId != null);
 
   /// Mark what [draft] replied to or forwarded, now that it is away: the
   /// message it was written from, and each message it carries whole as an
@@ -3558,35 +3636,45 @@ class CachedImapEngine
     MailCredentials credentials,
     em.MimeMessage message, {
     Draft? draft,
+    SendTiming? timing,
   }) async {
+    Future<void> server(Future<void> Function() send) =>
+        timing == null ? send() : timing.time('server', send);
+
     final injected = senderFactory?.call(account, credentials);
-    if (injected != null) return injected.send(message);
+    if (injected != null) return server(() => injected.send(message));
 
     if (account.provider == MailProvider.outlook &&
         credentials is OAuthCredentials) {
       final sender = graphSenderFactory?.call(account, credentials) ??
           GraphSender(
-            accessToken: ({bool force = false}) =>
-                _tokenFor(account, force: force),
+            // The credentials' own, which is this account's token, timed
+            // where the send is.
+            accessToken: credentials.accessToken,
             mailbox: account.isShared ? account.emailAddress : null,
           );
+      if (draft == null) return server(() => sender.send(message));
       // The draft, not just the built message: a message too large to post
       // in one request has to be assembled on the server from its parts,
       // and the parts are in the draft.
-      return draft == null
-          ? sender.send(message)
-          : sender.sendDraft(
-              draft: draft,
-              account: account,
-              threadHeaders: await _threadHeaders(account, draft),
+      final threadHeaders = timing == null
+          ? await _threadHeaders(account, draft)
+          : await timing.time(
+              'threading',
+              () => _threadHeaders(account, draft),
             );
+      return server(() => sender.sendDraft(
+            draft: draft,
+            account: account,
+            threadHeaders: threadHeaders,
+          ));
     }
 
-    return SmtpSender.forProvider(
-      provider: account.provider,
-      user: account.emailAddress,
-      credentials: credentials,
-    ).send(message);
+    return server(() => SmtpSender.forProvider(
+          provider: account.provider,
+          user: account.emailAddress,
+          credentials: credentials,
+        ).send(message));
   }
 
   /// Outlook's `Thread-Index` and `Thread-Topic` for a reply or forward of

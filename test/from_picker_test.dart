@@ -150,5 +150,8 @@ class _Recording extends SampleMailEngine {
   final sent = <Draft>[];
 
   @override
-  Future<void> sendDraft(Draft draft) async => sent.add(draft);
+  Future<void> sendDraft(
+    Draft draft, {
+    void Function()? onAccepted,
+  }) async => sent.add(draft);
 }
