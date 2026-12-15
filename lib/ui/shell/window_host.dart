@@ -117,6 +117,21 @@ class _WindowHostState extends ConsumerState<WindowHost> {
       setState(() => _unanswered = true);
       await work.settled(unansweredFor);
     }
+    // A message sent from here has gone, and the screen with it, as soon as
+    // the server had it. What follows (its copy in Drafts taken out, what
+    // it answered marked) is waited for to the end, however long, as the
+    // screen waited for the whole send when it stayed for it, and quietly:
+    // nothing here says the server has not answered of a message that went.
+    if (work.sending) {
+      if (mounted) {
+        setState(() {
+          _unanswered = false;
+          _finishing = true;
+          _afterSending = true;
+        });
+      }
+      await work.sendsDone();
+    }
     await SystemNavigator.pop();
   }
 
@@ -135,34 +150,39 @@ class _WindowHostState extends ConsumerState<WindowHost> {
   /// [finishWithin] passed with the work still on its way.
   bool _unanswered = false;
 
+  /// Waiting for what follows a message sent: see [WorkInFlight.sendsDone].
+  bool _afterSending = false;
+
   @override
   Widget build(BuildContext context) => PopScope(
         // Back would end the window, and the work with it.
         canPop: !_finishing || _unanswered,
         child: Scaffold(
-          body: _unanswered
-              ? const Center(
-                  child: Padding(
-                    padding: EdgeInsets.all(24),
-                    child: Text(
-                      'The server has not answered, so the change may not '
-                      'have been made.',
-                      textAlign: TextAlign.center,
-                    ),
-                  ),
-                )
-              : !_finishing
-                  ? null
-                  : const Center(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          CircularProgressIndicator(),
-                          SizedBox(height: 16),
-                          Text('Telling the server…'),
-                        ],
+          body: _afterSending
+              ? const Center(child: CircularProgressIndicator())
+              : _unanswered
+                  ? const Center(
+                      child: Padding(
+                        padding: EdgeInsets.all(24),
+                        child: Text(
+                          'The server has not answered, so the change may '
+                          'not have been made.',
+                          textAlign: TextAlign.center,
+                        ),
                       ),
-                    ),
+                    )
+                  : !_finishing
+                      ? null
+                      : const Center(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              CircularProgressIndicator(),
+                              SizedBox(height: 16),
+                              Text('Telling the server…'),
+                            ],
+                          ),
+                        ),
         ),
       );
 }

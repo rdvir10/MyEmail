@@ -671,6 +671,46 @@ void main() {
       // The folder counts read again after a send, as after any.
       await tester.pumpAndSettle();
     });
+
+    testWidgets(
+        'one sent waits for what follows it, however long, and never says '
+        'the server has not answered', (tester) async {
+      // The screen goes as soon as the server has the message. Waited for
+      // as other work is, at most half a minute, a Drafts copy queued
+      // behind a long sync was said not to have been made, of a message
+      // that had gone, and the window ended with it and the mark undone.
+      final c = await pump(tester);
+      final accounts = await c.read(accountsProvider.future);
+      final ended = windowEndings(tester);
+      final engine = _HeldEngine()..tidying = Completer();
+      final draft = Draft(
+        accountId: accounts.first.id,
+        kind: ComposeKind.newMessage,
+        to: const [MailAddress(email: 'dana@example.com')],
+        subject: 'Numbers',
+        htmlBody: '<p>Thursday.</p>',
+      );
+      await pump(tester,
+          home: WindowHost(request: ComposeWindow(draft)), engine: engine);
+
+      await tester.tap(find.byTooltip('Send'));
+      await tester.pump();
+      await tester.pump();
+      expect(engine.sent.single.subject, 'Numbers');
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.byType(ComposeScreen), findsNothing,
+          reason: 'gone once the server had it');
+
+      await tester.pump(const Duration(seconds: 60));
+      expect(find.textContaining('has not answered'), findsNothing);
+      expect(ended, isEmpty, reason: 'still tidying up after it');
+
+      engine.tidying!.complete();
+      await tester.pump(const Duration(seconds: 1));
+      expect(ended, hasLength(1));
+      // The folder counts read again after it, as after any send.
+      await tester.pump(const Duration(seconds: 5));
+    });
   });
 
   // Undo Send holds a message in this copy of the app's memory for its
@@ -867,10 +907,16 @@ class _HeldEngine extends SampleMailEngine {
   /// Sends refused, as a server says no.
   bool refuseSends = false;
 
+  /// What follows a send once the server has it (the copy in Drafts taken
+  /// out, the mark on what it answered), held until the test says.
+  Completer<void>? tidying;
+
   @override
   Future<void> sendDraft(Draft draft, {void Function()? onAccepted}) async {
     if (refuseSends) throw const SendFailed('The server said no.');
     sent.add(draft);
+    onAccepted?.call();
+    await tidying?.future;
   }
 
   /// Every message an invitation ([_invitation]), whose answers wait to

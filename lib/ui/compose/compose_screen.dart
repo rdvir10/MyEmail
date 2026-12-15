@@ -858,8 +858,9 @@ class _ComposeScreenState extends ConsumerState<ComposeScreen>
           .send(draft, onAccepted: accepted.complete);
       // A window of its own ends this copy of the app as it closes, and
       // with it whatever is still going: it waits for this first, as it
-      // waited for the whole send when the screen stayed for it.
-      ref.read(workInFlightProvider).add(sending);
+      // waited for the whole send when the screen stayed for it. A Quick
+      // Step that replies waits for it too, before it deletes.
+      ref.read(workInFlightProvider).addSend(sending);
       // The send's own failure is thrown from here, as ever; once it is
       // accepted, nothing after it is.
       await Future.any([accepted.future, sending]);

@@ -50,9 +50,9 @@ class InAWindow extends Notifier<bool> {
 final inAWindowProvider = NotifierProvider<InAWindow, bool>(InAWindow.new);
 
 /// What this copy of the app has asked of a server and not yet heard back
-/// about: a delete, a move, a mark, what follows a message sent once the
-/// server has it. MessageActions notes each one here, and each bar it
-/// raises to say one was not done; compose notes a send.
+/// about: a delete, a move, a mark, a message sent. MessageActions notes
+/// each one here, and each bar it raises to say one was not done; compose
+/// notes each message it sends.
 ///
 /// For a window of its own, which is a whole copy of the app that ends
 /// with the window: it waits for these before it ends (see WindowHost), or
@@ -65,8 +65,17 @@ class WorkInFlight {
   /// Bars saying something asked was not done, until each closes.
   final _sayings = <Future<void>>{};
 
-  /// Whether anything is still on its way, or still being said.
+  /// Messages sent, until what follows each once its server has it (its
+  /// copy in Drafts taken out, what it answered marked, the folders read
+  /// again) is done.
+  final _sends = <Future<void>>{};
+
+  /// Whether anything is still on its way, or still being said. Not the
+  /// sends: see [sendsDone].
   bool get busy => _work.isNotEmpty || _sayings.isNotEmpty;
+
+  /// Whether a message sent from here is still being followed up.
+  bool get sending => _sends.isNotEmpty;
 
   /// [work] noted until it is done, however it ends. What it comes to is
   /// for its caller: nothing here reads it, and an error is not thrown
@@ -80,6 +89,21 @@ class WorkInFlight {
   /// a window no longer than [settled] lets anything; in the main window
   /// nothing waits on it, and the next bar MessageActions raises closes it.
   void addSaying(Future<Object?> shown) => _note(_sayings, shown);
+
+  /// [sending], a message on its way and what follows it once the server
+  /// has it, noted until all of that is done: see [sendsDone].
+  void addSend(Future<Object?> sending) => _note(_sends, sending);
+
+  /// Done once every message noted with [addSend] has been followed up,
+  /// those added meanwhile included, however long it takes. Not limited
+  /// as [settled] is, and nothing waiting on it says the server has not
+  /// answered: the message has gone, and a window that ended before this
+  /// left its copy in Drafts and the mark on what it answered undone.
+  Future<void> sendsDone() async {
+    while (_sends.isNotEmpty) {
+      await Future.wait([..._sends]);
+    }
+  }
 
   static void _note(Set<Future<void>> into, Future<Object?> it) {
     late final Future<void> noted;
