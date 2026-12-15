@@ -38,6 +38,7 @@ import 'package:myemail/domain/time_zones.dart'
     show allTimeZones, ianaZoneOf, isTimeZone;
 import 'package:myemail/state/duet_providers.dart';
 import 'package:myemail/state/providers.dart';
+import 'package:myemail/state/sync_providers.dart' show mailNotifierProvider;
 import 'package:myemail/ui/settings/duet_screen.dart';
 import 'package:myemail/ui/settings/settings_screen.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -1807,6 +1808,104 @@ void main() {
         expect(line, findsNothing);
       });
     }
+
+    testWidgets('meetings only: Send now asks for them too, so a key '
+        'refused to a take is found taken again', (tester) async {
+      tester.view.physicalSize = const Size(1000, 1600);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final engine = SampleMailEngine();
+      final hadco = (await tester.runAsync(() => _hadcoOn(engine)))!;
+      final ui = MemoryUiStateStore();
+      // On, no Inbox ticked, Hadco's calendar named.
+      await ui.writeString(
+        UiStateKeys.duet,
+        DuetSettings(
+          enabled: true,
+          server: 'https://connector.example/',
+          meetingsAccountId: hadco.id,
+        ).toJson(),
+      );
+      final secrets = MemoryCredentialStore();
+      await secrets.writeSecret(DuetUploader.keyName, _key);
+      final notifier = FakeMailNotifier();
+      var takeStatus = 401;
+      final takes = <http.Request>[];
+      MockClient connector() => MockClient((request) async {
+            if ((jsonDecode(request.body) as Map)['action'] == 'take') {
+              takes.add(request);
+              return takeStatus == 200
+                  ? http.Response(jsonEncode({'requests': []}), 200)
+                  : http.Response('{"error":"key"}', takeStatus);
+            }
+            return http.Response('{}', 200);
+          });
+      // A routine take, as the background makes: the key refused.
+      var later = DateTime.now();
+      Future<void> routineTake() => tester.runAsync(() =>
+          takeDuetMeetingsIfDue(engine, ui, secrets, notifier,
+              client: connector(), clock: () => later));
+      await routineTake();
+      expect(takes, hasLength(1));
+      expect(await tester.runAsync(() => DuetUploader.keyRefused(ui, _key)),
+          isTrue);
+
+      final c = ProviderContainer(overrides: [
+        uiStateStoreProvider.overrideWithValue(ui),
+        credentialStoreProvider.overrideWithValue(secrets),
+        mailEngineProvider.overrideWithValue(engine),
+        mailNotifierProvider.overrideWithValue(notifier),
+        duetUploaderProvider.overrideWith((ref) => DuetUploader(
+              engine: engine,
+              ui: ui,
+              secrets: secrets,
+              client: MockClient((_) async => http.Response('{}', 200)),
+            )),
+        duetMeetingsProvider.overrideWith((ref) => DuetMeetings(
+              engine: engine,
+              ui: ui,
+              secrets: secrets,
+              notifier: notifier,
+              client: connector(),
+            )),
+      ]);
+      addTearDown(c.dispose);
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: c,
+        child: const MaterialApp(home: DuetScreen()),
+      ));
+      await tester.pumpAndSettle();
+      Future<void> sendNow() async {
+        final send = find.byKey(const ValueKey('duet-send'));
+        await tester.ensureVisible(send);
+        await tester.tap(send);
+        await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 300)));
+        await tester.pumpAndSettle();
+      }
+
+      // Still refused: asked, and said under Meetings from Duet.
+      await sendNow();
+      expect(takes, hasLength(2));
+      expect(await tester.runAsync(() => DuetUploader.keyRefused(ui, _key)),
+          isTrue);
+      final line = find.byKey(const ValueKey('duet-meetings-status'));
+      await tester.ensureVisible(line);
+      expect(tester.widget<Text>(line).data,
+          startsWith('The connector refused the upload key · '));
+
+      // The connector put right: Send now finds the key taken, and the
+      // routine takes go on.
+      takeStatus = 200;
+      await sendNow();
+      expect(takes, hasLength(3));
+      expect(await tester.runAsync(() => DuetUploader.keyRefused(ui, _key)),
+          isFalse);
+      later = DateTime.now().add(const Duration(minutes: 6));
+      await routineTake();
+      expect(takes, hasLength(4));
+    });
 
     testWidgets('the Settings row says meetings are on with no Inbox sent',
         (tester) async {

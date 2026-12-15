@@ -1,9 +1,11 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../data/duet/duet_meetings.dart';
 import '../data/duet/duet_uploader.dart';
 import '../data/ui_state_store.dart';
 import '../domain/duet_settings.dart';
 import 'providers.dart';
+import 'sync_providers.dart' show mailNotifierProvider;
 
 /// Settings, Claude (Duet), kept where the background worker reads them.
 class DuetSettingsNotifier extends Notifier<DuetSettings> {
@@ -76,4 +78,13 @@ final duetUploaderProvider = Provider<DuetUploader>((ref) => DuetUploader(
       engine: ref.watch(mailEngineProvider),
       ui: ref.watch(uiStateStoreProvider),
       secrets: ref.watch(credentialStoreProvider),
+    ));
+
+/// Duet's meetings as Send now takes them, with the app's engine, stores
+/// and notices; a test's own client in tests.
+final duetMeetingsProvider = Provider<DuetMeetings>((ref) => DuetMeetings(
+      engine: ref.watch(mailEngineProvider),
+      ui: ref.watch(uiStateStoreProvider),
+      secrets: ref.watch(credentialStoreProvider),
+      notifier: ref.watch(mailNotifierProvider),
     ));

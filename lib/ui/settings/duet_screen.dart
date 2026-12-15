@@ -8,8 +8,11 @@ import '../../data/duet/duet_meetings.dart' show DuetMeetingsStatus;
 import '../../data/duet/duet_uploader.dart';
 import '../../data/ui_state_store.dart';
 import '../../domain/account.dart';
-import '../../state/calendar_view_providers.dart' show calendarAccountsProvider;
+import '../../state/calendar_providers.dart' show deviceCalendarProvider;
+import '../../state/calendar_view_providers.dart'
+    show calendarAccountsProvider, calendarRefreshProvider;
 import '../../state/duet_providers.dart';
+import '../../state/meeting_alert_providers.dart' show calendarKeeperProvider;
 import '../../state/providers.dart';
 import '../messages/date_format.dart';
 
@@ -220,9 +223,44 @@ class _DuetScreenState extends ConsumerState<DuetScreen> {
   Future<void> _send({bool again = false}) async {
     setState(() => _sending = true);
     final uploader = _uploader;
+    // Duet's meetings too, where a calendar is named: with no Inbox sent,
+    // the take is the only request made with the key, so the only way Send
+    // now can find a refused key taken again. Taken before the waits.
+    final meetings = ref.read(duetSettingsProvider).meetingsAccountId == null
+        ? null
+        : (
+            take: ref.read(duetMeetingsProvider),
+            calendar: ref.read(deviceCalendarProvider),
+            refresh: ref.read(calendarRefreshProvider.notifier),
+            keeper: ref.read(calendarKeeperProvider),
+            ui: ref.read(uiStateStoreProvider),
+          );
     await _saveTyped();
     if (again) await uploader.forgetSent();
     final result = await uploader.run(force: true);
+    if (meetings != null) {
+      // As the app in front takes them (AppShell), but now.
+      String? zone;
+      try {
+        zone = await meetings.calendar.timeZoneId();
+      } catch (_) {
+        // Then the one kept, as the background has it.
+      }
+      final took = await meetings.take.run(zone: zone, force: true);
+      if (took.made && took.accountId != null) {
+        meetings.refresh.now();
+        meetings.keeper.meetingMail(took.accountId!);
+      }
+      String? asked;
+      try {
+        asked = await meetings.ui.readFresh(UiStateKeys.duetMeetingsStatus);
+      } catch (_) {
+        asked = meetings.ui.readString(UiStateKeys.duetMeetingsStatus);
+      }
+      if (mounted) {
+        setState(() => _meetings = DuetMeetingsStatus.from(asked));
+      }
+    }
     if (!mounted) return;
     unawaited(_readTrouble());
     setState(() {
