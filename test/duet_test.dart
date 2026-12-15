@@ -682,27 +682,97 @@ void main() {
         expect(body(2)['keep'] as List, isNot(contains(gone)));
       });
 
-      test('a read-once account is sent every pass, as it was, so what is '
-          'past its day goes from the connector as soon as before', () async {
-        await allSent();
-        await switchOn(const DuetSettings(
+      test('a read-once account with nothing new, and nothing gone from its '
+          'Inbox, is sent once an hour, not every pass (#24)', () async {
+        // Sent every pass, some 288 times a day, each a rewrite of its
+        // file on the connector. Nothing on the connector waits on it: a
+        // read-once upload carries no list of what the Inbox holds, and
+        // the connector takes out what is past its day as Duet reads.
+        const readOnce = DuetSettings(
           enabled: true,
           accounts: {'acct-personal'},
           readOnce: {'acct-personal'},
-        ));
+        );
+        await allSent();
+        await switchOn(readOnce);
         await later();
+        expect(requests, hasLength(3), reason: 'a policy changed is sent');
+        expect(body(2)['messages'], isEmpty);
+        expect((body(2)['account'] as Map)['policy'], 'readOnce');
+        expect(body(2).containsKey('keep'), isFalse);
+        final quiet = await later();
+        expect(requests, hasLength(3), reason: 'nothing new, nothing gone');
+        expect(quiet.line, 'Up to date');
+        await later(const Duration(minutes: 40));
+        expect(requests, hasLength(3));
+        await later(DuetUploader.readOnceResendAfter);
+        expect(requests, hasLength(4), reason: 'an hour on, sent all the same');
+        expect(body(3)['messages'], isEmpty);
         await later();
         expect(requests, hasLength(4));
-        expect(body(3)['messages'], isEmpty);
-        expect((body(3)['account'] as Map)['policy'], 'readOnce');
+
+        // A message gone from its Inbox: sent at the next pass.
+        final inbox = (await engine.cachedFolders('acct-personal'))
+            .firstWhere((f) => f.role == FolderRole.inbox);
+        final list = await engine.cachedMessages(inbox.id, limit: 500);
+        await engine.deleteMessages([list.last.id]);
+        await later();
+        expect(requests, hasLength(5));
+
+        // Send now, a new key, a new address: never left.
+        await uploader().run(force: true);
+        expect(requests, hasLength(6), reason: 'Send now');
+        await uploader().keepKey('BCDE-FGHJ-KMNP-QRST-UVWX-YZ23');
+        await later();
+        expect(requests, hasLength(7), reason: 'a new key');
+        expect(requests.last.headers['X-MyEmail-Upload-Key'],
+            'BCDE-FGHJ-KMNP-QRST-UVWX-YZ23');
+        await ui.writeString(
+          UiStateKeys.duet,
+          const DuetSettings(
+            enabled: true,
+            server: 'https://other.example',
+            accounts: {'acct-personal'},
+            readOnce: {'acct-personal'},
+          ).toJson(),
+        );
+        await later();
+        expect(requests, hasLength(8), reason: 'a new address');
+        expect(requests.last.url.host, 'other.example');
+
+        // Unticked, it is cleared; ticked again, sent at the next pass.
+        await ui.writeString(
+          UiStateKeys.duet,
+          const DuetSettings(enabled: true, server: 'https://other.example')
+              .toJson(),
+        );
+        await later();
+        expect(since(8).cleared, ['acct-personal']);
+        await ui.writeString(
+          UiStateKeys.duet,
+          const DuetSettings(
+            enabled: true,
+            server: 'https://other.example',
+            accounts: {'acct-personal'},
+            readOnce: {'acct-personal'},
+          ).toJson(),
+        );
+        await later();
+        expect(since(9).sent, ['acct-personal']);
 
         // Back to keep, it is sent: the connector last took it as
         // read-once, whatever it took before that.
-        await switchOn(
-            const DuetSettings(enabled: true, accounts: {'acct-personal'}));
+        await ui.writeString(
+          UiStateKeys.duet,
+          const DuetSettings(
+            enabled: true,
+            server: 'https://other.example',
+            accounts: {'acct-personal'},
+          ).toJson(),
+        );
         await later();
-        expect(requests, hasLength(5));
-        expect((body(4)['account'] as Map)['policy'], 'keep');
+        expect(requests, hasLength(11));
+        expect((body(10)['account'] as Map)['policy'], 'keep');
       });
 
       test('a new connector address is sent to at the next pass', () async {

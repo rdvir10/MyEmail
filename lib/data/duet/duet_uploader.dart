@@ -88,9 +88,10 @@ class _Heard {
 /// but answered otherwise, it is on the connector all the same. One
 /// unticked, removed, or every one with the switch off, is cleared from it.
 ///
-/// A keep account with nothing new, its name, its Inbox and the connector's
-/// address as they were when the connector last took it, is not sent again
-/// until [resendAfter]: each upload rewrites the account's file in the
+/// An account with nothing new, its name, its policy, its Inbox and the
+/// connector's address as they were when the connector last took it, is not
+/// sent again until [resendAfter] (a read-once account's until
+/// [readOnceResendAfter]): each upload rewrites the account's file in the
 /// connector's Blob store, whose operations are counted by the month.
 class DuetUploader {
   DuetUploader({
@@ -131,6 +132,14 @@ class DuetUploader {
   /// left on the connector is put right within that time. The mail itself
   /// goes once: a store emptied by hand still needs Send everything again.
   static const resendAfter = Duration(hours: 3);
+
+  /// The same for a read-once account (Hadco's), which went every pass,
+  /// some 288 times a day. Its upload carries no list of what its Inbox
+  /// holds, so what leaves the Inbox stays on the connector until Duet has
+  /// read it or its day is up, sent or not; and the connector takes out
+  /// what is past its day as Duet lists, searches or reads, not only as an
+  /// upload comes. Skipped, then, it leaves nothing there for longer.
+  static const readOnceResendAfter = Duration(hours: 1);
 
   /// The longest a routine pass waits after passes that failed: the wait
   /// doubles from [run]'s `every` at each failure in a row, up to this.
@@ -266,16 +275,24 @@ class DuetUploader {
           'name': account.displayName,
           'policy': readOnce ? 'readOnce' : 'keep',
         };
-        final keep = readOnce ? null : [for (final m in list) m.id];
-        final digest = await _digestOf(settings, about, keep);
+        final holds = [for (final m in list) m.id];
+        final keep = readOnce ? null : holds;
+        // What the Inbox holds is in a read-once account's digest too, though
+        // not in its upload: anything gone from the Inbox, like anything
+        // new, sends it at the next pass.
+        final digest = await _digestOf(settings, about, holds);
         // Nothing it would change: the connector writes the same file
-        // again. Never a read-once account's: its upload is also when the
-        // connector takes out what is past its day, so it goes every pass,
-        // as it always has.
+        // again. A read-once account's went every pass, as its upload was
+        // taken to be when the connector takes out what is past its day:
+        // it is not the only time (see [readOnceResendAfter]).
         if (!force &&
-            !readOnce &&
             messages.isEmpty &&
-            _unchanged(posted[account.id], digest, now)) {
+            _unchanged(
+              posted[account.id],
+              digest,
+              now,
+              within: readOnce ? readOnceResendAfter : resendAfter,
+            )) {
           continue;
         }
         // Unticked, or switched off, since the pass began: not sent. What
@@ -732,29 +749,36 @@ class DuetUploader {
   }
 
   /// What an upload leaves on the connector besides new mail: where it
-  /// goes, the account's name and policy, and for a keep account the ids
-  /// its Inbox holds, sorted, since the connector takes them as a set.
+  /// goes, the account's name and policy, and the ids its Inbox [holds],
+  /// sorted, since the connector takes a keep account's as a set. A keep
+  /// account's digest is as it was before a read-once account's had them.
   static Future<String> _digestOf(
     DuetSettings settings,
     Map<String, Object?> about,
-    List<String>? keep,
+    List<String> holds,
   ) async {
     final hash = await Sha256().hash(utf8.encode(jsonEncode({
       'server': settings.server,
       'account': about,
-      'keep': keep == null ? null : ([...keep]..sort()),
+      'keep': [...holds]..sort(),
     })));
     return base64Encode(hash.bytes);
   }
 
   /// Whether [last], what the connector last took of an account, is
-  /// [digest] and recent enough to stand for it [now]. One from a time
-  /// ahead of now (the clock put back) does not.
-  static bool _unchanged(_Posted? last, String digest, DateTime now) =>
+  /// [digest] and recent enough to stand for it [now]: taken less than
+  /// [within] ago. One from a time ahead of now (the clock put back) does
+  /// not.
+  static bool _unchanged(
+    _Posted? last,
+    String digest,
+    DateTime now, {
+    required Duration within,
+  }) =>
       last != null &&
       last.digest == digest &&
       !now.isBefore(last.at) &&
-      now.difference(last.at) < resendAfter;
+      now.difference(last.at) < within;
 
   /// [changed], this pass's word on the accounts it sent, put with what the
   /// device has now. The app and the worker pass each with its own copy,
