@@ -9,18 +9,29 @@ import 'sync_providers.dart' show mailNotifierProvider;
 
 /// Settings, Claude (Duet), kept where the background worker reads them.
 class DuetSettingsNotifier extends Notifier<DuetSettings> {
+  late UiStateStore _store;
+
   @override
   DuetSettings build() {
-    final store = ref.watch(uiStateStoreProvider);
+    final store = _store = ref.watch(uiStateStoreProvider);
     listenSelf((_, next) => store.writeString(UiStateKeys.duet, next.toJson()));
     return DuetSettings.fromJson(store.readString(UiStateKeys.duet));
   }
 
   void setEnabled(bool on) => state = state.copyWith(enabled: on);
 
-  void setServer(String server) => state = state.copyWith(
-        server: server.trim().isEmpty ? DuetSettings.defaultServer : server.trim(),
-      );
+  /// The connector's address set to [server], where it is one
+  /// ([DuetSettings.addressOf]), and kept where the background reads it
+  /// before this returns, so a pass that starts at once goes there. Only
+  /// as the Duet screen keeps the field (Done, Send now, Back, the app
+  /// leaving the front), never as it is typed: a pass sent the key and the
+  /// mail to a host half typed.
+  Future<void> setServer(String server) async {
+    final address = DuetSettings.addressOf(server);
+    if (address == null) return;
+    state = state.copyWith(server: address);
+    await _store.writeString(UiStateKeys.duet, state.toJson());
+  }
 
   /// [accountId] sent or not; ticked the first time, Hadco's address starts
   /// read-once.

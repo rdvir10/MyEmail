@@ -35,6 +35,24 @@ class DuetSettings {
   /// until it expires.
   final String? meetingsAccountId;
 
+  /// [typed] as a connector's address to keep: https, with a host, no
+  /// more than a path after it and no slash at its end; null where it is
+  /// not one. The upload key goes to it with the mail.
+  static String? addressOf(String typed) {
+    final text = typed.trim();
+    if (text.contains(RegExp(r'\s'))) return null;
+    final uri = Uri.tryParse(text);
+    if (uri == null ||
+        uri.scheme != 'https' ||
+        uri.host.isEmpty ||
+        uri.userInfo.isNotEmpty ||
+        uri.hasQuery ||
+        uri.hasFragment) {
+      return null;
+    }
+    return text.replaceAll(RegExp(r'/+$'), '');
+  }
+
   /// Whether [address] is one whose mail is sent read-once at first: Hadco's.
   static bool readOnceByDefault(String address) =>
       address.toLowerCase().trim().endsWith('@hadco-metal.com');

@@ -297,7 +297,12 @@ class DuetUploader {
         }
         // Unticked, or switched off, since the pass began: not sent. What
         // was sent of it before is cleared at the next pass.
-        if (!_sends(await _readSettings(), account.id)) continue;
+        final current = await _readSettings();
+        if (!_sends(current, account.id)) continue;
+        // The connector's address changed since the pass began: the old
+        // one has been cleared, and the record is the new one's. Sent to
+        // the old one now, it would stay there.
+        if (current.server != settings.server) continue;
         // On the record before it goes, with nothing counted sent: the
         // connector keeps an upload before it answers, so one answered
         // otherwise, or not at all, or a pass stopped on its way, may have
@@ -363,7 +368,19 @@ class DuetUploader {
   /// works. For Remove key on the Duet screen, before the key goes: a
   /// clear left for the next pass would then have no key, and what was
   /// sent would stay on the connector. Nothing is uploaded. Never throws.
-  Future<DuetClearResult> clearWaiting() async {
+  Future<DuetClearResult> clearWaiting() => _clearOnly(everyAccount: false);
+
+  /// Before the connector's address is changed (the Duet screen): every
+  /// account on the record of what is on the connector cleared from it, at
+  /// the address set now and with the key kept, while they still reach
+  /// it, as Remove key clears before the key goes. Once the address is
+  /// changed only the new connector is asked, and the old one would keep
+  /// what it has for good. Nothing is uploaded; [forgetConnector] follows.
+  /// Never throws.
+  Future<DuetClearResult> clearConnector() => _clearOnly(everyAccount: true);
+
+  /// [clearWaiting], or where [everyAccount], [clearConnector].
+  Future<DuetClearResult> _clearOnly({required bool everyAccount}) async {
     final now = _clock();
     var waiting = 0;
     final client = _given ?? http.Client();
@@ -372,9 +389,10 @@ class DuetUploader {
       final sentIds = await _readSent();
       final accounts = await engine.loadAccounts();
       final onIt = _onIt(settings, {for (final a in accounts) a.id});
+      bool clears(String id) => everyAccount || !onIt.contains(id);
       final gone = [
         for (final id in sentIds.keys)
-          if (!onIt.contains(id)) id,
+          if (clears(id)) id,
       ];
       waiting = gone.length;
       if (gone.isEmpty) return (waiting: 0, problem: null);
@@ -401,14 +419,21 @@ class DuetUploader {
       // Cleared, but kept on the record all the same: an upload of it that
       // may still reach the connector (see [_keepSent]).
       final problem = problems.firstOrNull ??
-          (kept.keys.any((id) => !onIt.contains(id))
+          (kept.keys.any(clears)
               ? 'Something sent a moment ago may still reach your connector.'
               : null);
-      await _keepStatus(
-        now,
-        problem ?? 'Cleared from your connector',
-        ok: problem == null,
-      );
+      // Before an address is changed, what went wrong is asked about, and
+      // the status line would say it of the new connector once changed.
+      if (!everyAccount || problem == null) {
+        await _keepStatus(
+          now,
+          problem ??
+              (everyAccount
+                  ? 'Cleared from your old connector'
+                  : 'Cleared from your connector'),
+          ok: problem == null,
+        );
+      }
       return (waiting: waiting, problem: problem);
     } catch (e) {
       debugPrint('[myemail] duet: clears not done: ${e.runtimeType}');
@@ -729,6 +754,17 @@ class DuetUploader {
   /// account: for a new upload key, which would otherwise wait up to
   /// [resendAfter] to be used for an account with nothing new.
   Future<void> forgetPosted() => ui.writeString(UiStateKeys.duetPosted, null);
+
+  /// Once the connector's address has changed: the record of what is on
+  /// the connector made the new one's, which holds nothing from this
+  /// device, so the next pass sends every account there, with its newest
+  /// mail; what the connector last took, and the upload stamps, forgotten
+  /// with it. What [clearConnector] could not clear stays on the old one.
+  Future<void> forgetConnector() async {
+    await ui.writeString(UiStateKeys.duetSent, null);
+    await ui.writeString(UiStateKeys.duetUploads, null);
+    await forgetPosted();
+  }
 
   /// What the connector last took from this device, by account: a digest of
   /// what the upload would leave there besides new mail (see [_digestOf]),

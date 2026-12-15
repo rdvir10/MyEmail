@@ -8,6 +8,7 @@ import '../../data/duet/duet_meetings.dart' show DuetMeetingsStatus;
 import '../../data/duet/duet_uploader.dart';
 import '../../data/ui_state_store.dart';
 import '../../domain/account.dart';
+import '../../domain/duet_settings.dart';
 import '../../state/calendar_providers.dart' show deviceCalendarProvider;
 import '../../state/calendar_view_providers.dart'
     show calendarAccountsProvider, calendarRefreshProvider;
@@ -64,6 +65,18 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
   /// providers can no longer be read.
   late final DuetUploader _uploader;
 
+  /// The settings, taken at the start for the same reason: the address
+  /// field is kept as the screen closes too.
+  late final DuetSettingsNotifier _settings;
+
+  /// The connector's address as it is kept: the field is kept only where
+  /// it says another ([_addressOther]).
+  late String _savedServer;
+
+  /// The address typed being kept, while it is: one at a time, as the app
+  /// leaving the front (hidden, then paused) asks twice.
+  Future<bool>? _moving;
+
   /// Back taken, the key typed being kept first: see [build].
   bool _leaving = false;
 
@@ -102,6 +115,8 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
       if (mounted) setState(() => _meetings = DuetMeetingsStatus.from(text));
     });
     _uploader = ref.read(duetUploaderProvider);
+    _settings = ref.read(duetSettingsProvider.notifier);
+    _savedServer = ref.read(duetSettingsProvider).server;
     _readTrouble();
     var unread = false;
     ref
@@ -126,18 +141,20 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    // A key typed and not yet kept, kept as the screen closes.
-    unawaited(_saveTyped());
+    // An address or a key typed and not yet kept, kept as the screen
+    // closes.
+    unawaited(_keepTyped(ask: false));
     _server.dispose();
     _key.dispose();
     super.dispose();
   }
 
-  /// A key typed and not yet kept, kept as the app leaves the front: an
-  /// app swiped away or stopped there never closes the screen. Not while
-  /// it is only inactive, with the notification shade pulled down, a
-  /// system dialog open or another app in focus beside it: a key half
-  /// typed would be kept, unseen in the hidden field, and refused.
+  /// An address or a key typed and not yet kept, kept as the app leaves
+  /// the front: an app swiped away or stopped there never closes the
+  /// screen. Not while it is only inactive, with the notification shade
+  /// pulled down, a system dialog open or another app in focus beside it:
+  /// a key half typed would be kept, unseen in the hidden field, and
+  /// refused.
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state != AppLifecycleState.hidden &&
@@ -145,19 +162,30 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
         state != AppLifecycleState.detached) {
       return;
     }
-    unawaited(_saveTyped().then((_) {
+    unawaited(_keepTyped(ask: false).then((_) {
       if (mounted) setState(() {});
     }));
   }
 
-  /// Back with a key typed and not yet kept: kept first, then the screen
-  /// closed, so Settings reads what is wrong with sending with it kept.
-  /// Kept only as the screen closed, it was kept after Settings had read.
+  /// Back with an address or a key typed and not yet kept: kept first,
+  /// then the screen closed, so Settings reads what is wrong with sending
+  /// with them kept. Kept only as the screen closed, they were kept after
+  /// Settings had read.
   Future<void> _keepThenLeave() async {
     if (_leaving) return;
     _leaving = true;
-    await _saveTyped();
+    await _keepTyped(ask: true);
     if (mounted) Navigator.of(context).pop();
+  }
+
+  /// The address typed, then the key typed, kept: what is on the old
+  /// connector is cleared with the key kept, which a new key typed is not
+  /// yet. Both fields read at once: they may be gone by the time the
+  /// address is kept. See [_saveAddress] for [ask].
+  Future<void> _keepTyped({required bool ask}) async {
+    final key = _key.text;
+    await _saveAddress(ask: ask);
+    await _saveTyped(key);
   }
 
   ({String line, DateTime? at, bool ok})? _readStatus() => _statusFrom(
@@ -196,10 +224,12 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
   /// use it. Nor anything before the kept key has been read.
   ///
   /// False where the phone's secure storage would not keep it: said under
-  /// the field. Never throws: thrown, Send now spun for ever.
-  Future<bool> _saveTyped() async {
-    if (!_keyLoaded || !_typedOther) return true;
-    final typed = _key.text.trim();
+  /// the field. Never throws: thrown, Send now spun for ever. [field] is
+  /// the field's text as read before, where it may be gone now.
+  Future<bool> _saveTyped([String? field]) async {
+    final text = field ?? _key.text;
+    if (!_keyLoaded || !_isOther(text)) return true;
+    final typed = text.trim();
     final was = _storedKey;
     _storedKey = typed;
     try {
@@ -223,10 +253,122 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
   /// Whether the field holds a key other than the one kept, as the
   /// connector reads keys: the same key with other dashes or capitals is
   /// not another, and would only send everything again for nothing.
-  bool get _typedOther {
-    final typed = DuetUploader.typedKey(_key.text);
+  bool get _typedOther => _isOther(_key.text);
+
+  bool _isOther(String text) {
+    final typed = DuetUploader.typedKey(text);
     return typed.isNotEmpty &&
         typed != DuetUploader.typedKey(_storedKey ?? '');
+  }
+
+  /// The address in the field, where it is one to keep
+  /// ([DuetSettings.addressOf]) and not the one kept; null otherwise.
+  String? get _addressOther {
+    final typed = DuetSettings.addressOf(_server.text);
+    final kept = DuetSettings.addressOf(_savedServer) ?? _savedServer;
+    return typed == kept ? null : typed;
+  }
+
+  /// The address in the field kept (see [_addressOther]): on Done, on Send
+  /// now, on Back, and as the app leaves the front or the screen closes.
+  /// It took effect at each keystroke, and a pass while it was typed sent
+  /// the key and the mail to a host half typed. Never one that is not an
+  /// https address: false then, and said under the field.
+  ///
+  /// What was sent is cleared from the connector at the old address first,
+  /// with the key kept, as Remove key clears first
+  /// ([DuetUploader.clearConnector]); the record of what is on the
+  /// connector is then the new one's, with nothing on it, so the next pass
+  /// sends everything there ([DuetUploader.forgetConnector]). It used to
+  /// stay on the old one for good. A clear that cannot be done is asked
+  /// about where [ask]: an app leaving the front, or a screen closed,
+  /// cannot ask, and the address stays as it was.
+  ///
+  /// True where the address in the field is the one kept, now. Never
+  /// throws.
+  Future<bool> _saveAddress({required bool ask}) {
+    final address = _addressOther;
+    if (address == null) {
+      return Future.value(DuetSettings.addressOf(_server.text) != null);
+    }
+    return _moving ??=
+        _moveTo(address, ask: ask).whenComplete(() => _moving = null);
+  }
+
+  Future<bool> _moveTo(String address, {required bool ask}) async {
+    final old = _savedServer;
+    try {
+      final cleared = await _uploader.clearConnector();
+      if (cleared.problem case final problem?) {
+        if (!ask || !mounted) return false;
+        final left = _named(await DuetUploader.accountsOnRecord(_uploader.ui));
+        if (!mounted) return false;
+        // Not spinning behind the question.
+        final spinning = _sending;
+        if (spinning) setState(() => _sending = false);
+        final anyway = await showDialog<bool>(
+          context: context,
+          builder: (context) => AlertDialog(
+            title: const Text('Change the connector address?'),
+            content: Text(
+              '$problem What was sent from $left is still on the connector '
+              'at $old, and clearing it needs that address and the upload '
+              'key. Keep the old address and try again later, or change it '
+              'anyway: it then stays there.',
+            ),
+            actions: [
+              TextButton(
+                key: const ValueKey('duet-address-keep'),
+                onPressed: () => Navigator.of(context).pop(false),
+                child: const Text('Keep the old address'),
+              ),
+              TextButton(
+                key: const ValueKey('duet-address-anyway'),
+                onPressed: () => Navigator.of(context).pop(true),
+                child: const Text('Change anyway'),
+              ),
+            ],
+          ),
+        );
+        if (!mounted) return false;
+        if (anyway != true) {
+          setState(() => _server.text = old);
+          return false;
+        }
+        if (spinning) setState(() => _sending = true);
+      }
+      await _settings.setServer(address);
+      _savedServer = address;
+      await _uploader.forgetConnector();
+    } catch (e) {
+      debugPrint('[myemail] duet: address not kept: ${e.runtimeType}');
+      return false;
+    }
+    if (mounted) {
+      unawaited(_readTrouble());
+      setState(() => _status = _readStatus());
+    }
+    return true;
+  }
+
+  /// The accounts [ids] by name, for a sentence: "Personal and Projects".
+  String _named(Set<String> ids) {
+    final accounts = ref.read(accountsProvider).value ?? const <Account>[];
+    final names = [
+      for (final a in accounts)
+        if (ids.contains(a.id)) a.displayName,
+    ];
+    final others = ids.length - names.length;
+    if (others > 0) {
+      names.add(others == 1
+          ? 'an account no longer here'
+          : '$others accounts no longer here');
+    }
+    return switch (names) {
+      [] => 'your Inboxes',
+      [final one] => one,
+      _ => '${names.take(names.length - 1).join(', ')} and ${names.last}',
+    };
   }
 
   /// [work], with Send now spinning and the buttons off until it ends,
@@ -332,8 +474,12 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
             keeper: ref.read(calendarKeeperProvider),
             ui: ref.read(uiStateStoreProvider),
           );
+    // The address typed first, while the key kept still clears the old
+    // connector: not sent where it is not one, or stays as it was.
+    final key = _key.text;
+    if (!await _saveAddress(ask: true)) return;
     // A key typed that could not be kept: not sent with the old one.
-    if (!await _saveTyped()) return;
+    if (!await _saveTyped(key)) return;
     if (again) await uploader.forgetSent();
     final result = await uploader.run(force: true);
     if (meetings != null) {
@@ -455,8 +601,25 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
               autocorrect: false,
               enableSuggestions: false,
               enableIMEPersonalizedLearning: false,
-              decoration: const InputDecoration(labelText: 'Connector address'),
-              onChanged: notifier.setServer,
+              textInputAction: TextInputAction.done,
+              decoration: InputDecoration(
+                labelText: 'Connector address',
+                // Kept later, never as it is typed: see [_saveAddress].
+                helperText: _addressOther == null
+                    ? null
+                    : 'Saved when you tap Done or Send now, or leave this '
+                        'screen.',
+                helperMaxLines: 2,
+                errorText: DuetSettings.addressOf(_server.text) == null
+                    ? 'Not saved: the address must start with https://'
+                    : null,
+                errorMaxLines: 2,
+              ),
+              onChanged: (_) => setState(() {}),
+              onSubmitted: (_) {
+                if (_sending) return;
+                _busy('the address', () => _saveAddress(ask: true));
+              },
             ),
           ),
           Padding(
@@ -625,7 +788,8 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
               'key, checks leave it alone, and while it fails they try less '
               'often; Send now always tries at once. Clearing needs the '
               'upload key, so Remove key clears what is waiting before it '
-              'removes the key. '
+              'removes the key, and before a new connector address is used, '
+              'what was sent is cleared from the old one, or you are asked. '
               'An account set to the last day only (Hadco) sends that day, '
               'and each message is removed once Duet has read it, or after a '
               'day. Claude reads them only with the connector key, set in '
@@ -698,8 +862,8 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
       ),
     );
     return PopScope<Object?>(
-      // Back waits only while there is a key to keep.
-      canPop: !_keyLoaded || !_typedOther,
+      // Back waits only while there is an address or a key to keep.
+      canPop: (!_keyLoaded || !_typedOther) && _addressOther == null,
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop) _keepThenLeave();
       },

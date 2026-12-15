@@ -1799,6 +1799,41 @@ void main() {
       expect(kept['ok'], isFalse);
     });
 
+    test('a pass under way as the connector address changes sends nothing '
+        'more to the old one, and counts nothing sent (#20)', () async {
+      await switchOn(const DuetSettings(
+        enabled: true,
+        server: 'https://old.example',
+        accounts: {'acct-personal', 'acct-side'},
+      ));
+      final stop = _Stop('acct-personal');
+      final going = keeping(ui, stops: [stop]).run();
+      addTearDown(() async {
+        stop.letGo();
+        await going;
+      });
+      await stop.reached.future;
+      // The Duet screen, meanwhile: the old connector cleared, the new
+      // address kept, and the record the new connector's.
+      await ui.writeString(
+        UiStateKeys.duet,
+        const DuetSettings(
+          enabled: true,
+          server: 'https://new.example',
+          accounts: {'acct-personal', 'acct-side'},
+        ).toJson(),
+      );
+      await uploader().forgetConnector();
+      stop.letGo();
+      await going;
+      expect(since(0).sent, ['acct-personal'],
+          reason: 'Projects not sent to the old connector');
+      expect({for (final r in requests) r.url.host}, {'old.example'});
+      expect((await recordIn(ui))['acct-personal'], isEmpty,
+          reason: 'nothing counted sent: the next pass sends it all to the '
+              'new one');
+    });
+
     test("what goes wrong is logged by its kind alone, never its text or a "
         "message's id, and the status line is the app's own sentence (#21)",
         () async {
@@ -2570,6 +2605,7 @@ void main() {
       bool settings = false,
       MemoryCredentialStore? store,
       List<http.Request>? requests,
+      String server = DuetSettings.defaultServer,
     }) async {
       tester.view.physicalSize = const Size(800, 2000);
       tester.view.devicePixelRatio = 1.0;
@@ -2584,8 +2620,11 @@ void main() {
       final ui = MemoryUiStateStore();
       await ui.writeString(
         UiStateKeys.duet,
-        const DuetSettings(enabled: true, accounts: {'acct-personal'})
-            .toJson(),
+        DuetSettings(
+          enabled: true,
+          server: server,
+          accounts: const {'acct-personal'},
+        ).toJson(),
       );
       final secrets = store ?? MemoryCredentialStore();
       await secrets.writeSecret(
@@ -2864,6 +2903,167 @@ void main() {
       await tester.pump();
       expect(told()['inputType'], containsPair('name', 'TextInputType.url'));
       learnsNothing('the address');
+    });
+
+    /// The connector's address as the background reads it.
+    String savedServer(ProviderContainer c) => DuetSettings.fromJson(
+            c.read(uiStateStoreProvider).readString(UiStateKeys.duet))
+        .server;
+
+    Future<void> settle(WidgetTester tester) async {
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 300)));
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('a connector address is kept on Done or Back, never as it is '
+        'typed; the old connector is cleared first, and the new one sent '
+        'everything (#20)', (tester) async {
+      final requests = <http.Request>[];
+      final c = await duetOn(tester,
+          status: () => 200,
+          settings: true,
+          requests: requests,
+          server: 'https://old.example');
+      await tester.tap(find.text('Claude (Duet)'));
+      await tester.pumpAndSettle();
+      await tapAndWait(tester, find.byKey(const ValueKey('duet-send')));
+      expect({for (final r in requests) r.url.host}, {'old.example'});
+      final address = find.byKey(const ValueKey('duet-server'));
+      final pass = c.read(duetUploaderProvider);
+
+      // A pass while it is typed: to the old address, never a host half
+      // typed.
+      await tester.enterText(address, 'https://ne');
+      await tester.pump();
+      await tester.runAsync(() => pass.run(force: true));
+      expect(requests.last.url.host, 'old.example');
+      expect(savedServer(c), 'https://old.example');
+
+      // Not https: never kept.
+      await tester.enterText(address, 'http://new.example');
+      await tester.pump();
+      expect(find.text('Not saved: the address must start with https://'),
+          findsOneWidget);
+      final before = requests.length;
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await settle(tester);
+      expect(savedServer(c), 'https://old.example');
+      expect(requests, hasLength(before));
+
+      // Done: the old connector cleared, with the key kept, and then the
+      // new address kept, with nothing on it.
+      await tester.enterText(address, 'https://new.example/');
+      await tester.pump();
+      expect(
+          find.text('Saved when you tap Done or Send now, or leave this '
+              'screen.'),
+          findsOneWidget);
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await settle(tester);
+      expect(requests, hasLength(before + 1));
+      final clear = requests[before];
+      final said = jsonDecode(clear.body) as Map;
+      expect(
+          (clear.url.host, said['clear'], (said['account'] as Map)['key']),
+          ('old.example', true, 'acct-personal'));
+      expect(clear.headers['X-MyEmail-Upload-Key'],
+          'abcd-efgh-jkmn-pqrs-tuvw-xyz2');
+      expect(savedServer(c), 'https://new.example');
+      expect(
+          await DuetUploader.accountsOnRecord(c.read(uiStateStoreProvider)),
+          isEmpty);
+      expect(find.textContaining('Cleared from your old connector ·'),
+          findsOneWidget);
+
+      // The next pass sends everything there (one at once: the last went
+      // a moment ago).
+      await tester.runAsync(() => pass.run(force: true));
+      expect(requests.last.url.host, 'new.example');
+      expect((jsonDecode(requests.last.body) as Map)['messages'] as List,
+          hasLength(DuetUploader.perPass));
+
+      // Back with another typed: kept before the screen closes, the one
+      // before cleared first.
+      await tester.enterText(address, 'https://third.example');
+      await tester.pump();
+      final atBack = requests.length;
+      await tester.pageBack();
+      await settle(tester);
+      expect(find.byType(DuetScreen), findsNothing);
+      expect(requests, hasLength(atBack + 1));
+      expect(requests[atBack].url.host, 'new.example');
+      expect((jsonDecode(requests[atBack].body) as Map)['clear'], isTrue);
+      expect(savedServer(c), 'https://third.example');
+    });
+
+    testWidgets('an old connector that cannot be cleared: asked before the '
+        'address changes, saying what stays there; as the app leaves, left '
+        'as it was (#20)', (tester) async {
+      var status = 200;
+      final requests = <http.Request>[];
+      final c = await duetOn(tester,
+          status: () => status,
+          requests: requests,
+          server: 'https://old.example');
+      await tapAndWait(tester, find.byKey(const ValueKey('duet-send')));
+      final address = find.byKey(const ValueKey('duet-server'));
+      const asked = 'The connector refused it (HTTP 503). What was sent from '
+          'Personal is still on the connector at https://old.example, and '
+          'clearing it needs that address and the upload key. Keep the old '
+          'address and try again later, or change it anyway: it then stays '
+          'there.';
+      status = 503;
+
+      // The app leaves the front: nobody to ask, so the address stays.
+      await tester.enterText(address, 'https://new.example');
+      await tester.pump();
+      final binding = tester.binding;
+      addTearDown(() {
+        binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+        binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      });
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await settle(tester);
+      expect(find.text(asked), findsNothing);
+      expect(requests.last.url.host, 'old.example', reason: 'tried');
+      expect(savedServer(c), 'https://old.example');
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+
+      // Done: asked. Kept, the field says the old one again.
+      await tester.enterText(address, 'https://new.example');
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await settle(tester);
+      expect(find.text(asked), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('duet-address-keep')));
+      await tester.pumpAndSettle();
+      expect(savedServer(c), 'https://old.example');
+      expect(tester.widget<TextField>(address).controller!.text,
+          'https://old.example');
+
+      // Send now with it typed again: asked again, and changed anyway.
+      // The record is the new connector's, and it is sent everything.
+      await tester.enterText(address, 'https://new.example');
+      await tapAndWait(tester, find.byKey(const ValueKey('duet-send')));
+      expect(find.text(asked), findsOneWidget);
+      status = 200;
+      await tester.tap(find.byKey(const ValueKey('duet-address-anyway')));
+      await settle(tester);
+      expect(savedServer(c), 'https://new.example');
+      expect(requests.last.url.host, 'new.example');
+      expect((jsonDecode(requests.last.body) as Map)['messages'] as List,
+          hasLength(DuetUploader.perPass));
+      expect(
+          tester
+              .widget<ButtonStyleButton>(
+                  find.byKey(const ValueKey('duet-send')))
+              .onPressed,
+          isNotNull);
     });
   });
 }
