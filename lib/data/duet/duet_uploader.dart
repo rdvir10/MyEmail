@@ -140,6 +140,10 @@ class DuetUploader {
   /// not give the upload key.
   static const keyNotRead = 'The upload key could not be read.';
 
+  /// What a pass, or a clear, says where something unforeseen stopped it:
+  /// never the error's own text (see [run]).
+  static const somethingWrong = 'Something went wrong in MyEmail.';
+
   /// Bring the connector up to date, if switched on and [every] has passed
   /// since the last time (or [force]). Never throws: what went wrong is the
   /// answer's line, and kept for the settings screen.
@@ -249,8 +253,10 @@ class DuetUploader {
           try {
             text = (await engine.loadMessageBody(m.id)).text;
           } catch (e) {
-            // Its text another time; the others go now.
-            debugPrint('[myemail] duet: no text for ${m.id}: $e');
+            // Its text another time; the others go now. Logged by the
+            // error's kind alone: its text, or the message's id, could
+            // carry what the mail says or who it is from.
+            debugPrint('[myemail] duet: a text not read: ${e.runtimeType}');
             continue;
           }
           messages.add(_messageJson(m, text));
@@ -311,7 +317,11 @@ class DuetUploader {
         );
       }
     } catch (e) {
-      problems.add('$e');
+      // A sentence of the app's own for the status line, and the error's
+      // kind alone for the log: its text, which went to both, can carry an
+      // address, a folder's name or what a server said.
+      debugPrint('[myemail] duet: pass stopped: ${e.runtimeType}');
+      problems.add(somethingWrong);
     } finally {
       if (_given == null) client.close();
     }
@@ -385,7 +395,7 @@ class DuetUploader {
       return (waiting: waiting, problem: problem);
     } catch (e) {
       debugPrint('[myemail] duet: clears not done: ${e.runtimeType}');
-      return (waiting: waiting, problem: 'Something went wrong in MyEmail.');
+      return (waiting: waiting, problem: somethingWrong);
     } finally {
       if (_given == null) client.close();
     }
@@ -1028,7 +1038,7 @@ class DuetUploader {
     try {
       return await ui.readFresh(key);
     } catch (e) {
-      debugPrint('[myemail] duet: $key read from the copy: $e');
+      debugPrint('[myemail] duet: $key read from the copy: ${e.runtimeType}');
       return ui.readString(key);
     }
   }
@@ -1107,8 +1117,9 @@ Future<void> sendToDuetIfDue(
   try {
     final result =
         await DuetUploader(engine: engine, ui: ui, secrets: secrets).run();
+    // The line is one of the app's own sentences, never an error's text.
     if (result.ran) debugPrint('[myemail] duet: ${result.line}');
   } catch (e) {
-    debugPrint('[myemail] duet: $e');
+    debugPrint('[myemail] duet: ${e.runtimeType}');
   }
 }

@@ -15,6 +15,8 @@ import 'package:myemail/data/ui_state_store.dart';
 import 'package:myemail/domain/account.dart';
 import 'package:myemail/domain/duet_settings.dart';
 import 'package:myemail/domain/folder_role.dart';
+import 'package:myemail/domain/mail_folder.dart';
+import 'package:myemail/domain/mail_message.dart';
 import 'package:myemail/state/duet_providers.dart';
 import 'package:myemail/state/providers.dart';
 import 'package:myemail/ui/settings/duet_screen.dart';
@@ -75,6 +77,28 @@ class _FailingSecrets extends MemoryCredentialStore {
   @override
   Future<void> deleteSecret(String accountId) async =>
       deletes ? _fail() : super.deleteSecret(accountId);
+}
+
+/// The sample mail, whose texts or Inbox fail to load while told to, with
+/// errors that quote the mail, as a server's may.
+class _QuotingEngine extends SampleMailEngine {
+  /// A message whose text will not load.
+  String? noTextFor;
+
+  /// Whether no account's folders will load.
+  bool noFolders = false;
+
+  @override
+  Future<MailBody> loadMessageBody(String messageId) async {
+    if (messageId == noTextFor) throw StateError('Subject: Lunch with Dana');
+    return super.loadMessageBody(messageId);
+  }
+
+  @override
+  Future<List<MailFolder>> cachedFolders(String accountId) async {
+    if (noFolders) throw StateError('IMAP: no INBOX for dana@example.com');
+    return super.cachedFolders(accountId);
+  }
 }
 
 /// A pass stopped on its way at the upload of [account] (its clear, where
@@ -1703,6 +1727,47 @@ void main() {
       expect((await offline.run(force: true)).line, 'Could not reach the connector.');
       final kept = jsonDecode(ui.readString(UiStateKeys.duetStatus)!) as Map;
       expect(kept['ok'], isFalse);
+    });
+
+    test("what goes wrong is logged by its kind alone, never its text or a "
+        "message's id, and the status line is the app's own sentence (#21)",
+        () async {
+      final logs = <String>[];
+      final print = debugPrint;
+      debugPrint = (String? message, {int? wrapWidth}) => logs.add('$message');
+      addTearDown(() => debugPrint = print);
+      final quoting = _QuotingEngine();
+      engine = quoting;
+      final inbox = await inboxOf('acct-personal');
+      final newest = ([
+        ...await engine.cachedMessages(inbox, limit: DuetUploader.keepIds),
+      ]..sort((a, b) => b.date.compareTo(a.date)))
+          .first;
+      await switchOn(
+          const DuetSettings(enabled: true, accounts: {'acct-personal'}));
+
+      // One message's text would not load: the others go.
+      quoting.noTextFor = newest.id;
+      await uploader().run();
+      final ids = [
+        for (final m in (body(0)['messages'] as List).cast<Map>()) m['id'],
+      ];
+      expect(ids, isNot(contains(newest.id)));
+      expect(ids, hasLength(DuetUploader.perPass - 1));
+
+      // The pass stopped part way: said in the app's words.
+      quoting.noFolders = true;
+      final stopped = await uploader().run(force: true);
+      expect(stopped.line, 'Something went wrong in MyEmail.');
+      final kept = jsonDecode(ui.readString(UiStateKeys.duetStatus)!) as Map;
+      expect((kept['line'], kept['ok']),
+          ('Something went wrong in MyEmail.', false));
+
+      final logged = logs.join('\n');
+      expect(logged, contains('StateError'));
+      for (final told in [newest.id, 'Lunch with Dana', 'dana@example.com']) {
+        expect(logged, isNot(contains(told)));
+      }
     });
   });
 

@@ -583,7 +583,9 @@ class AndroidMailNotifier implements MailNotifier {
         ),
       );
     } catch (e) {
-      debugPrint('[myemail] duet meetings: notice not shown: $e');
+      // The error's kind alone: its text could carry the meeting's.
+      debugPrint('[myemail] duet meetings: notice not shown: '
+          '${e.runtimeType}');
     }
   }
 
