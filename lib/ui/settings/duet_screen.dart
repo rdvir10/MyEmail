@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -31,6 +32,16 @@ class _DuetScreenState extends ConsumerState<DuetScreen> {
   bool _showKey = false;
   bool _sending = false;
 
+  /// The upload key as it is kept, once read ([_keyLoaded]): null for
+  /// none. The field is kept only where it says something else, and never
+  /// when emptied: Remove key is for that.
+  String? _storedKey;
+  bool _keyLoaded = false;
+
+  /// Taken at the start: the field is kept as the screen closes, when the
+  /// providers can no longer be read.
+  late final DuetUploader _uploader;
+
   /// The last pass's line, and when.
   ({String line, DateTime? at, bool ok})? _status;
 
@@ -55,16 +66,28 @@ class _DuetScreenState extends ConsumerState<DuetScreen> {
         .then((text) {
       if (mounted) setState(() => _meetings = DuetMeetingsStatus.from(text));
     });
+    _uploader = ref.read(duetUploaderProvider);
     ref
         .read(credentialStoreProvider)
         .readSecret(DuetUploader.keyName)
-        .then((key) {
-      if (mounted && key != null) setState(() => _key.text = key);
+        .then<String?>((key) => key, onError: (Object e) {
+      debugPrint('[myemail] duet: key not read: ${e.runtimeType}');
+      return null;
+    }).then((key) {
+      if (!mounted) return;
+      final kept = key?.trim() ?? '';
+      setState(() {
+        _keyLoaded = true;
+        _storedKey = kept.isEmpty ? null : kept;
+        if (_key.text.isEmpty) _key.text = kept;
+      });
     });
   }
 
   @override
   void dispose() {
+    // A key typed and not yet kept, kept as the screen closes.
+    unawaited(_saveTyped());
     _server.dispose();
     _key.dispose();
     super.dispose();
@@ -87,33 +110,80 @@ class _DuetScreenState extends ConsumerState<DuetScreen> {
     }
   }
 
-  Future<void> _saveKey(String key) async {
-    final store = ref.read(credentialStoreProvider);
-    final trimmed = key.trim();
-    if (trimmed.isEmpty) {
-      await store.deleteSecret(DuetUploader.keyName);
-    } else {
-      await store.writeSecret(DuetUploader.keyName, trimmed);
-    }
+  /// The key in the field kept (see [DuetUploader.keepKey]): on Done, on
+  /// Send now, and as the screen closes. Only a key, and one other than
+  /// the one kept: an empty field never takes the kept key away, as it
+  /// used to with the last keystroke, before a clear still waiting could
+  /// use it. Nor anything before the kept key has been read.
+  Future<void> _saveTyped() async {
+    if (!_keyLoaded) return;
+    final typed = _key.text.trim();
+    if (typed.isEmpty || typed == _storedKey) return;
+    _storedKey = typed;
+    await _uploader.keepKey(typed);
   }
 
-  /// A key typed: kept, and what the connector last took forgotten, so the
-  /// next pass sends every account with it, not hours later. The key itself
-  /// is kept only with the account secrets.
-  Future<void> _keyTyped(String key) async {
-    // Meetings from Duet need a key: its picker follows the field.
-    setState(() {});
-    // Taken before the wait: the screen may be closed by the time the key
-    // is kept, and the records must go all the same.
-    final uploader = ref.read(duetUploaderProvider);
-    await _saveKey(key);
-    await uploader.forgetPosted();
+  /// Remove key: the clears waiting done first, while the key still works
+  /// (see [DuetUploader.clearWaiting]), then the key taken away. One that
+  /// cannot be done keeps the key, and Ron is told why and asked.
+  Future<void> _removeKey() async {
+    setState(() => _sending = true);
+    final cleared = await _uploader.clearWaiting();
+    if (!mounted) return;
+    setState(() {
+      _sending = false;
+      if (cleared.waiting > 0) _status = _readStatus();
+    });
+    if (cleared.problem case final problem?) {
+      final anyway = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Remove the upload key?'),
+          content: Text(
+            '$problem What was sent is still on your connector, and '
+            'clearing it needs the key. Keep the key and try again later, '
+            'or remove it anyway.',
+          ),
+          actions: [
+            TextButton(
+              key: const ValueKey('duet-remove-keep'),
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text('Keep the key'),
+            ),
+            TextButton(
+              key: const ValueKey('duet-remove-anyway'),
+              onPressed: () => Navigator.of(context).pop(true),
+              child: const Text('Remove anyway'),
+            ),
+          ],
+        ),
+      );
+      if (anyway != true || !mounted) return;
+    }
+    await _uploader.removeKey();
+    if (!mounted) return;
+    setState(() {
+      _storedKey = null;
+      _key.clear();
+    });
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+        persist: false,
+        content: Text(switch (cleared) {
+          (waiting: 0, problem: _) => 'Upload key removed.',
+          (waiting: _, problem: null) =>
+            'Cleared from your connector, and the upload key removed.',
+          _ => 'Upload key removed. What was not cleared stays on your '
+              'connector.',
+        }),
+      ));
   }
 
   Future<void> _send({bool again = false}) async {
     setState(() => _sending = true);
-    final uploader = ref.read(duetUploaderProvider);
-    await _saveKey(_key.text);
+    final uploader = _uploader;
+    await _saveTyped();
     if (again) await uploader.forgetSent();
     final result = await uploader.run(force: true);
     if (!mounted) return;
@@ -140,8 +210,11 @@ class _DuetScreenState extends ConsumerState<DuetScreen> {
     // Those whose calendar MyEmail writes to itself: signed in with
     // Microsoft or Google, and not a shared mailbox.
     final calendars = ref.watch(calendarAccountsProvider);
-    // Only while switched on with a key: the connector is asked with it.
-    final meetingsWork = settings.enabled && _key.text.trim().isNotEmpty;
+    // Only while switched on with a key, kept or typed (kept as the screen
+    // closes): the connector is asked with it.
+    final typed = _key.text.trim();
+    final meetingsWork =
+        settings.enabled && (_storedKey != null || typed.isNotEmpty);
     // None, shown as '' (a dropdown's value), where the account named is
     // no longer one of those.
     final meetingsTo = calendars
@@ -212,18 +285,47 @@ class _DuetScreenState extends ConsumerState<DuetScreen> {
               autocorrect: false,
               enableSuggestions: false,
               textCapitalization: TextCapitalization.characters,
+              textInputAction: TextInputAction.done,
               decoration: InputDecoration(
                 labelText: 'Upload key',
                 hintText: 'XXXX-XXXX-XXXX-XXXX-XXXX-XXXX',
+                // Emptied, the kept key stays; typed, it is kept later.
+                helperText: !_keyLoaded
+                    ? null
+                    : typed.isEmpty && _storedKey != null
+                        ? 'Your saved key stays until you tap Remove key.'
+                        : typed.isNotEmpty && typed != _storedKey
+                            ? 'Saved when you tap Done or Send now, or '
+                                'leave this screen.'
+                            : null,
+                helperMaxLines: 2,
                 suffixIcon: IconButton(
                   tooltip: _showKey ? 'Hide the key' : 'Show the key',
                   icon: Icon(_showKey ? Icons.visibility_off : Icons.visibility),
                   onPressed: () => setState(() => _showKey = !_showKey),
                 ),
               ),
-              onChanged: _keyTyped,
+              // Meetings from Duet need a key: its picker follows the
+              // field.
+              onChanged: (_) => setState(() {}),
+              onSubmitted: (_) async {
+                await _saveTyped();
+                if (mounted) setState(() {});
+              },
             ),
           ),
+          if (_storedKey != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(4, 0, 4, 0),
+              child: Align(
+                alignment: AlignmentDirectional.centerEnd,
+                child: TextButton(
+                  key: const ValueKey('duet-remove-key'),
+                  onPressed: _sending ? null : _removeKey,
+                  child: const Text('Remove key'),
+                ),
+              ),
+            ),
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 20, 16, 4),
             child: Text(
@@ -303,7 +405,7 @@ class _DuetScreenState extends ConsumerState<DuetScreen> {
               'at the next check. Switched off, everything sent is cleared at '
               'the next check, or at once with Send now, and this then says '
               'Cleared from your connector. Clearing needs the upload key, so '
-              'empty it only after that. '
+              'Remove key clears what is waiting before it removes the key. '
               'An account set to the last day only (Hadco) sends that day, '
               'and each message is removed once Duet has read it, or after a '
               'day. Claude reads them only with the connector key, set in '

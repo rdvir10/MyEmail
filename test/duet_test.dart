@@ -371,6 +371,48 @@ void main() {
       expect(requests, hasLength(after));
     });
 
+    test('Remove key first: only the clears waiting go, and nothing is sent '
+        '(#8)', () async {
+      await switchOn(const DuetSettings(
+        enabled: true,
+        accounts: {'acct-personal', 'acct-side'},
+      ));
+      expect(await uploader().clearWaiting(), (waiting: 0, problem: null));
+      expect(requests, isEmpty, reason: 'nothing waits: nothing asked');
+
+      await uploader().run();
+      await ui.writeString(
+        UiStateKeys.duet,
+        const DuetSettings(enabled: true, accounts: {'acct-personal'})
+            .toJson(),
+      );
+      final from = requests.length;
+      expect(await uploader().clearWaiting(), (waiting: 1, problem: null));
+      expect(since(from).cleared, ['acct-side']);
+      expect(since(from).sent, isEmpty, reason: 'only the clears');
+      expect((await recordIn(ui)).keys, ['acct-personal']);
+      final said = jsonDecode(ui.readString(UiStateKeys.duetStatus)!) as Map;
+      expect((said['line'], said['ok']), ('Cleared from your connector', true));
+
+      // Switched off, and the connector out of reach: said, and still on
+      // the record for the next pass.
+      await ui.writeString(
+        UiStateKeys.duet,
+        const DuetSettings(enabled: false, accounts: {'acct-personal'})
+            .toJson(),
+      );
+      final offline = DuetUploader(
+        engine: engine,
+        ui: ui,
+        secrets: secrets,
+        clock: () => now,
+        client: MockClient((_) async => throw Exception('no network')),
+      );
+      expect(await offline.clearWaiting(),
+          (waiting: 1, problem: 'Could not reach the connector.'));
+      expect((await recordIn(ui)).keys, ['acct-personal']);
+    });
+
     test('Send everything again still clears an account unticked', () async {
       // It forgot every account sent, so one unticked just before stayed
       // on the connector for good.
@@ -1522,13 +1564,14 @@ void main() {
       expect(c.read(duetSettingsProvider).readOnce, {hadco.id},
           reason: "Hadco's starts read-once");
 
-      expect(await tester.runAsync(() => secrets.readSecret(DuetUploader.keyName)),
-          'abcd-efgh-jkmn-pqrs-tuvw-xyz2');
       await tester.ensureVisible(find.byKey(const ValueKey('duet-send')));
       await tester.tap(find.byKey(const ValueKey('duet-send')));
       await tester.runAsync(() => Future<void>.delayed(const Duration(seconds: 1)));
       await tester.pumpAndSettle();
 
+      expect(await tester.runAsync(() => secrets.readSecret(DuetUploader.keyName)),
+          'abcd-efgh-jkmn-pqrs-tuvw-xyz2',
+          reason: 'kept by Send now');
       expect(requests, isNotEmpty);
       expect(find.byKey(const ValueKey('duet-status')), findsOneWidget);
       expect(find.textContaining('Sent'), findsOneWidget);
@@ -1603,12 +1646,16 @@ void main() {
       await tester.enterText(
           find.byKey(const ValueKey('duet-key')), 'abcd-efgh-jkmn-pqrs-tuvw-xyz2');
       await tester.pumpAndSettle();
+      expect(ui.readString(UiStateKeys.duetPosted), isNotNull,
+          reason: 'kept on Done, not as it is typed');
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
       expect(ui.readString(UiStateKeys.duetPosted), isNull);
       expect(await tester.runAsync(() => secrets.readSecret(DuetUploader.keyName)),
           'abcd-efgh-jkmn-pqrs-tuvw-xyz2');
 
-      // The screen closed while the key is still being kept: forgotten all
-      // the same, and nothing thrown.
+      // Typed, and the screen closed: kept as it closes, and forgotten all
+      // the same while the key is still being kept, with nothing thrown.
       await ui.writeString(UiStateKeys.duetPosted, '{}');
       secrets.gate = Completer<void>();
       await tester.enterText(
@@ -1617,7 +1664,166 @@ void main() {
       secrets.gate!.complete();
       await tester.pumpAndSettle();
       expect(ui.readString(UiStateKeys.duetPosted), isNull);
+      expect(await tester.runAsync(() => secrets.readSecret(DuetUploader.keyName)),
+          'bcde-fghj-kmnp-qrst-uvwx-yz23');
       expect(tester.takeException(), isNull);
+    });
+
+    /// The Duet screen with [key] kept and Personal on the record of what
+    /// is on the connector, switched off: a clear waits for the next pass.
+    /// The connector's requests go to [requests], answered by [answer].
+    Future<(ProviderContainer, MemoryCredentialStore)> clearWaiting(
+      WidgetTester tester, {
+      required List<http.Request> requests,
+      required Future<http.Response> Function() answer,
+    }) async {
+      tester.view.physicalSize = const Size(1000, 1600);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final engine = SampleMailEngine();
+      final ui = MemoryUiStateStore();
+      await ui.writeString(
+        UiStateKeys.duet,
+        const DuetSettings(enabled: false, accounts: {'acct-personal'})
+            .toJson(),
+      );
+      await ui.writeString(
+          UiStateKeys.duetSent, jsonEncode({'acct-personal': ['m1']}));
+      final secrets = MemoryCredentialStore();
+      await secrets.writeSecret(
+          DuetUploader.keyName, 'abcd-efgh-jkmn-pqrs-tuvw-xyz2');
+      final c = ProviderContainer(overrides: [
+        uiStateStoreProvider.overrideWithValue(ui),
+        credentialStoreProvider.overrideWithValue(secrets),
+        mailEngineProvider.overrideWithValue(engine),
+        duetUploaderProvider.overrideWith((ref) => DuetUploader(
+              engine: engine,
+              ui: ui,
+              secrets: secrets,
+              client: MockClient((r) async {
+                requests.add(r);
+                return answer();
+              }),
+            )),
+      ]);
+      addTearDown(c.dispose);
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: c,
+        child: const MaterialApp(home: DuetScreen()),
+      ));
+      await tester.pumpAndSettle();
+      return (c, secrets);
+    }
+
+    Future<String?> keptKey(WidgetTester tester, CredentialStore secrets) =>
+        tester.runAsync<String?>(() => secrets.readSecret(DuetUploader.keyName));
+
+    testWidgets('the key field emptied keeps the key; Remove key clears '
+        'what waits, then removes it (#8)', (tester) async {
+      final requests = <http.Request>[];
+      final (_, secrets) = await clearWaiting(
+        tester,
+        requests: requests,
+        answer: () async => http.Response('{}', 200),
+      );
+      final field = find.byKey(const ValueKey('duet-key'));
+
+      // Emptied, as to retype it: the key stays, and the screen says so.
+      await tester.enterText(field, '');
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
+      expect(await keptKey(tester, secrets), 'abcd-efgh-jkmn-pqrs-tuvw-xyz2');
+      expect(find.text('Your saved key stays until you tap Remove key.'),
+          findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpAndSettle();
+      expect(await keptKey(tester, secrets), 'abcd-efgh-jkmn-pqrs-tuvw-xyz2',
+          reason: 'nor as the screen closes');
+      expect(requests, isEmpty);
+    });
+
+    testWidgets('Remove key clears what waits first, while the key works, '
+        'then removes it (#8)', (tester) async {
+      final requests = <http.Request>[];
+      final (_, secrets) = await clearWaiting(
+        tester,
+        requests: requests,
+        answer: () async => http.Response('{}', 200),
+      );
+      await tester.tap(find.byKey(const ValueKey('duet-remove-key')));
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 200)));
+      await tester.pumpAndSettle();
+
+      expect(requests, hasLength(1));
+      final sent = jsonDecode(requests.single.body) as Map;
+      expect((sent['clear'], (sent['account'] as Map)['key']),
+          (true, 'acct-personal'));
+      expect(requests.single.headers['X-MyEmail-Upload-Key'],
+          'abcd-efgh-jkmn-pqrs-tuvw-xyz2');
+      expect(await keptKey(tester, secrets), isNull);
+      expect(find.text('Cleared from your connector, and the upload key '
+          'removed.'), findsOneWidget);
+      expect(find.byKey(const ValueKey('duet-remove-key')), findsNothing);
+      expect(find.textContaining('Cleared from your connector ·'),
+          findsOneWidget, reason: 'the status line too');
+      expect(find.byKey(const ValueKey('duet-meetings-off')), findsOneWidget,
+          reason: "Duet's meetings have no key now either");
+    });
+
+    testWidgets('a clear that cannot be done keeps the key, says why, and '
+        'offers to remove it anyway (#8)', (tester) async {
+      final requests = <http.Request>[];
+      final (_, secrets) = await clearWaiting(
+        tester,
+        requests: requests,
+        answer: () async => throw Exception('no network'),
+      );
+      await tester.tap(find.byKey(const ValueKey('duet-remove-key')));
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 200)));
+      await tester.pumpAndSettle();
+      expect(find.text('Remove the upload key?'), findsOneWidget);
+      expect(
+          find.text('Could not reach the connector. What was sent is still '
+              'on your connector, and clearing it needs the key. Keep the '
+              'key and try again later, or remove it anyway.'),
+          findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('duet-remove-keep')));
+      await tester.pumpAndSettle();
+      expect(await keptKey(tester, secrets), 'abcd-efgh-jkmn-pqrs-tuvw-xyz2');
+      expect(find.byKey(const ValueKey('duet-remove-key')), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('duet-remove-key')));
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 200)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('duet-remove-anyway')));
+      await tester.pumpAndSettle();
+      expect(await keptKey(tester, secrets), isNull);
+      expect(find.text('Upload key removed. What was not cleared stays on '
+          'your connector.'), findsOneWidget);
+    });
+
+    testWidgets('with nothing waiting, Remove key just removes it (#8)',
+        (tester) async {
+      final requests = <http.Request>[];
+      final (c, secrets) = await clearWaiting(
+        tester,
+        requests: requests,
+        answer: () async => http.Response('{}', 200),
+      );
+      c.read(duetSettingsProvider.notifier).setEnabled(true);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('duet-remove-key')));
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 200)));
+      await tester.pumpAndSettle();
+      expect(requests, isEmpty);
+      expect(await keptKey(tester, secrets), isNull);
+      expect(find.text('Upload key removed.'), findsOneWidget);
     });
   });
 }

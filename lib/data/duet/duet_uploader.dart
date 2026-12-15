@@ -15,6 +15,11 @@ import '../ui_state_store.dart';
 /// What one pass did, for Settings, Claude (Duet) to say.
 typedef DuetResult = ({bool ran, int sent, String line});
 
+/// What [DuetUploader.clearWaiting] did: how many accounts were [waiting]
+/// to be cleared from the connector, and what went wrong, in a sentence:
+/// null where each was cleared.
+typedef DuetClearResult = ({int waiting, String? problem});
+
 /// What the connector last took of an account from this device: a digest
 /// of the upload, and when. See `DuetUploader._digestOf`.
 typedef _Posted = ({String digest, DateTime at});
@@ -94,8 +99,9 @@ class DuetUploader {
     // an account Ron had unticked since. Read again as each account goes.
     final settings = await _readSettings();
     final key = (await secrets.readSecret(keyName))?.trim() ?? '';
-    // With no key nothing is sent, nor cleared: the Duet screen says to
-    // empty it only once what was sent is cleared.
+    // With no key nothing is sent, nor cleared: the Duet screen's Remove
+    // key clears what is waiting before it takes the key away
+    // ([clearWaiting]).
     if (key.isEmpty) return (ran: false, sent: 0, line: '');
     // What was sent and when, as the device has it. The worker sends too,
     // through its own copy of the settings, and the app's copy, kept for
@@ -133,33 +139,16 @@ class DuetUploader {
     final problems = <String>[];
     try {
       final accounts = await engine.loadAccounts();
-      // On the connector, while switched on: the accounts ticked that are
-      // still here. Any other sent comes off it, whether unticked, removed
-      // (its id stayed ticked, out of sight), or switched off. No accounts
-      // at all is the list not read yet, not every one removed.
-      final here = {for (final a in accounts) a.id};
-      final onIt = {
-        if (settings.enabled)
-          for (final id in settings.accounts)
-            if (here.isEmpty || here.contains(id)) id,
-      };
-      for (final id in sentIds.keys) {
-        if (onIt.contains(id)) continue;
-        // Nothing of it counted sent from here on, kept so if the pass is
-        // stopped after the clear: ticked again, its mail was never sent.
-        final left = await _uncount(id);
-        stamps[id] = left;
-        final answer = await _post(client, settings, key, {
-          'account': {'key': id},
-          'clear': true,
-        });
-        if (answer.problem case final problem?) {
-          problems.add(problem);
-        } else {
-          cleared.add(id);
-          await _afterClear(id, left);
-        }
-      }
+      final onIt = _onIt(settings, {for (final a in accounts) a.id});
+      await _clear(
+        client,
+        settings,
+        key,
+        [for (final id in sentIds.keys) if (!onIt.contains(id)) id],
+        stamps,
+        cleared,
+        problems,
+      );
       for (final account in accounts) {
         if (!onIt.contains(account.id)) continue;
         final readOnce = settings.readOnce.contains(account.id);
@@ -258,12 +247,120 @@ class DuetUploader {
       1 => 'Sent 1 message',
       _ => 'Sent $sent messages',
     };
-    await ui.writeString(
-      UiStateKeys.duetStatus,
-      jsonEncode({'at': now.toIso8601String(), 'line': line, 'ok': problems.isEmpty}),
-    );
+    await _keepStatus(now, line, ok: problems.isEmpty);
     return (ran: true, sent: sent, line: line);
   }
+
+  /// The clears waiting, and only those: the accounts on the record of
+  /// what is on the connector that are no longer sent (unticked, removed,
+  /// or every one, switched off), cleared from it now, while the key still
+  /// works. For Remove key on the Duet screen, before the key goes: a
+  /// clear left for the next pass would then have no key, and what was
+  /// sent would stay on the connector. Nothing is uploaded. Never throws.
+  Future<DuetClearResult> clearWaiting() async {
+    final now = _clock();
+    var waiting = 0;
+    final client = _given ?? http.Client();
+    try {
+      final settings = await _readSettings();
+      final key = (await secrets.readSecret(keyName))?.trim() ?? '';
+      final sentIds = await _readSent();
+      final accounts = await engine.loadAccounts();
+      final onIt = _onIt(settings, {for (final a in accounts) a.id});
+      final gone = [
+        for (final id in sentIds.keys)
+          if (!onIt.contains(id)) id,
+      ];
+      waiting = gone.length;
+      if (gone.isEmpty) return (waiting: 0, problem: null);
+      if (key.isEmpty) {
+        return (waiting: waiting, problem: 'There is no upload key.');
+      }
+      final posted = await _readPosted();
+      final stamps = await _readStamps();
+      final cleared = <String>{};
+      final problems = <String>[];
+      await _clear(client, settings, key, gone, stamps, cleared, problems);
+      final kept = await _keepSent(stamps, cleared, const {});
+      await _keepPosted(posted, const {}, kept);
+      // Cleared, but kept on the record all the same: an upload of it that
+      // may still reach the connector (see [_keepSent]).
+      final problem = problems.firstOrNull ??
+          (kept.keys.any((id) => !onIt.contains(id))
+              ? 'Something sent a moment ago may still reach your connector.'
+              : null);
+      await _keepStatus(
+        now,
+        problem ?? 'Cleared from your connector',
+        ok: problem == null,
+      );
+      return (waiting: waiting, problem: problem);
+    } catch (e) {
+      debugPrint('[myemail] duet: clears not done: ${e.runtimeType}');
+      return (waiting: waiting, problem: 'Something went wrong in MyEmail.');
+    } finally {
+      if (_given == null) client.close();
+    }
+  }
+
+  /// [key], typed on the Duet screen, kept as the upload key, and what the
+  /// connector last took forgotten, so the next pass sends every account
+  /// with it, not hours later. The key itself is kept only with the
+  /// account secrets.
+  Future<void> keepKey(String key) async {
+    await secrets.writeSecret(keyName, key);
+    await forgetPosted();
+  }
+
+  /// The upload key taken away: for Remove key, once [clearWaiting] is
+  /// done, or Ron would have it go all the same.
+  Future<void> removeKey() => secrets.deleteSecret(keyName);
+
+  /// The accounts on the connector, while switched on: those ticked that
+  /// are still [here]. Any other sent comes off it, whether unticked,
+  /// removed (its id stayed ticked, out of sight), or switched off. No
+  /// accounts at all is the list not read yet, not every one removed.
+  static Set<String> _onIt(DuetSettings settings, Set<String> here) => {
+        if (settings.enabled)
+          for (final id in settings.accounts)
+            if (here.isEmpty || here.contains(id)) id,
+      };
+
+  /// Each of [ids] cleared from the connector: those it took added to
+  /// [cleared], and what went wrong with the others to [problems].
+  Future<void> _clear(
+    http.Client client,
+    DuetSettings settings,
+    String key,
+    List<String> ids,
+    Map<String, String> stamps,
+    Set<String> cleared,
+    List<String> problems,
+  ) async {
+    for (final id in ids) {
+      // Nothing of it counted sent from here on, kept so if the pass is
+      // stopped after the clear: ticked again, its mail was never sent.
+      final left = await _uncount(id);
+      stamps[id] = left;
+      final answer = await _post(client, settings, key, {
+        'account': {'key': id},
+        'clear': true,
+      });
+      if (answer.problem case final problem?) {
+        problems.add(problem);
+      } else {
+        cleared.add(id);
+        await _afterClear(id, left);
+      }
+    }
+  }
+
+  /// How the last pass went, for the Duet screen.
+  Future<void> _keepStatus(DateTime at, String line, {required bool ok}) =>
+      ui.writeString(
+        UiStateKeys.duetStatus,
+        jsonEncode({'at': at.toIso8601String(), 'line': line, 'ok': ok}),
+      );
 
   /// Forget what was sent, so the next pass sends the newest again: for a
   /// connector that lost its store, or a fresh start. Which accounts were
