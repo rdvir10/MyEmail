@@ -13,6 +13,19 @@ import '../../state/duet_providers.dart';
 import '../../state/providers.dart';
 import '../messages/date_format.dart';
 
+/// What is wrong with sending to the connector, in a line, for the Claude
+/// (Duet) row in Settings, in the words of the Duet screen's own lines.
+String duetTroubleLine(DuetTrouble trouble, {required bool use24h}) {
+  final since = '${formatDay(trouble.since)}, '
+      '${formatClock(trouble.since, use24h: use24h)}';
+  return switch (trouble) {
+    DuetTrouble(refused: true) => 'The connector refused the upload key',
+    DuetTrouble(status: null) => "The connector hasn't answered since $since",
+    DuetTrouble(:final status) =>
+      'The connector has answered with an error ($status) since $since',
+  };
+}
+
 /// Settings, Claude (Duet): the Inboxes MyEmail sends to Ron's connector for
 /// Claude, where Duet reads them. Text only, the newest messages, after each
 /// mail check. And the calendar Duet may add meetings to, which MyEmail
@@ -48,6 +61,11 @@ class _DuetScreenState extends ConsumerState<DuetScreen> {
   /// How the last ask for Duet's meetings went, by the app or the worker.
   DuetMeetingsStatus? _meetings;
 
+  /// What is wrong with sending to the connector, while it lasts: see
+  /// [DuetUploader.trouble]. Read as the screen opens, and after what is
+  /// done on it.
+  DuetTrouble? _trouble;
+
   @override
   void initState() {
     super.initState();
@@ -67,6 +85,7 @@ class _DuetScreenState extends ConsumerState<DuetScreen> {
       if (mounted) setState(() => _meetings = DuetMeetingsStatus.from(text));
     });
     _uploader = ref.read(duetUploaderProvider);
+    _readTrouble();
     ref
         .read(credentialStoreProvider)
         .readSecret(DuetUploader.keyName)
@@ -110,6 +129,11 @@ class _DuetScreenState extends ConsumerState<DuetScreen> {
     }
   }
 
+  Future<void> _readTrouble() async {
+    final trouble = await DuetUploader.trouble(ref.read(uiStateStoreProvider));
+    if (mounted) setState(() => _trouble = trouble);
+  }
+
   /// The key in the field kept (see [DuetUploader.keepKey]): on Done, on
   /// Send now, and as the screen closes. Only a key, and one other than
   /// the one kept: an empty field never takes the kept key away, as it
@@ -130,6 +154,7 @@ class _DuetScreenState extends ConsumerState<DuetScreen> {
     setState(() => _sending = true);
     final cleared = await _uploader.clearWaiting();
     if (!mounted) return;
+    unawaited(_readTrouble());
     setState(() {
       _sending = false;
       if (cleared.waiting > 0) _status = _readStatus();
@@ -162,6 +187,7 @@ class _DuetScreenState extends ConsumerState<DuetScreen> {
     }
     await _uploader.removeKey();
     if (!mounted) return;
+    unawaited(_readTrouble());
     setState(() {
       _storedKey = null;
       _key.clear();
@@ -187,6 +213,7 @@ class _DuetScreenState extends ConsumerState<DuetScreen> {
     if (again) await uploader.forgetSent();
     final result = await uploader.run(force: true);
     if (!mounted) return;
+    unawaited(_readTrouble());
     setState(() {
       _sending = false;
       _status = result.ran ? _readStatus() : _status;
@@ -228,6 +255,7 @@ class _DuetScreenState extends ConsumerState<DuetScreen> {
     String at(DateTime t) =>
         '${formatDay(t)}, ${formatClock(t, use24h: use24h)}';
     final status = _status;
+    final trouble = _trouble;
     // Not before the kept key is in the field: Send now keeps the field
     // first, and one tapped at once used to put nothing in the kept key's
     // place.
@@ -314,7 +342,9 @@ class _DuetScreenState extends ConsumerState<DuetScreen> {
               onChanged: (_) => setState(() {}),
               onSubmitted: (_) async {
                 await _saveTyped();
-                if (mounted) setState(() {});
+                if (!mounted) return;
+                unawaited(_readTrouble());
+                setState(() {});
               },
             ),
           ),
@@ -397,6 +427,22 @@ class _DuetScreenState extends ConsumerState<DuetScreen> {
                 style: status.ok
                     ? muted
                     : TextStyle(color: theme.colorScheme.error),
+              ),
+            ),
+          // While it lasts, what the checks do about it.
+          if (trouble != null && settings.enabled)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+              child: Text(
+                trouble.refused
+                    ? "Checks don't send with this key, or ask for Duet's "
+                        'meetings, until you change it or Send now gets '
+                        'through.'
+                    : 'Checks try again less often until the connector '
+                        'answers, up to once an hour. Send now tries at '
+                        'once.',
+                key: const ValueKey('duet-trouble'),
+                style: muted,
               ),
             ),
           Padding(

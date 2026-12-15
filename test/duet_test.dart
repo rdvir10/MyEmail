@@ -17,6 +17,7 @@ import 'package:myemail/domain/folder_role.dart';
 import 'package:myemail/state/duet_providers.dart';
 import 'package:myemail/state/providers.dart';
 import 'package:myemail/ui/settings/duet_screen.dart';
+import 'package:myemail/ui/settings/settings_screen.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shared_preferences_platform_interface/in_memory_shared_preferences_async.dart';
 import 'package:shared_preferences_platform_interface/shared_preferences_async_platform_interface.dart';
@@ -494,7 +495,8 @@ void main() {
           const DuetSettings(enabled: false, accounts: {'acct-personal'})
               .toJson(),
         );
-        now = now.add(const Duration(minutes: 6));
+        // The next pass, once the wait after a failure is over (#10).
+        now = now.add(const Duration(minutes: 11));
         final from = requests.length;
         final off = await keeping(ui).run();
         expect(since(from).cleared, ['acct-personal']);
@@ -674,9 +676,10 @@ void main() {
         await uploader().run(force: true);
         expect(requests, hasLength(3));
         // It may have been kept before the answer was lost, or not at all:
-        // what the connector holds is not known, so it is not assumed.
+        // what the connector holds is not known, so it is not assumed. The
+        // next pass, once the wait after a failure is over (#10).
         status = 200;
-        await later();
+        await later(const Duration(minutes: 11));
         expect(requests, hasLength(4));
         await later();
         expect(requests, hasLength(4));
@@ -1455,6 +1458,123 @@ void main() {
       });
     });
 
+    test('a key refused (401 or 403): routine passes send nothing with it '
+        'until it is changed or Send now gets through (#10)', () async {
+      const key = 'KEY1-KEY2-KEY3-KEY4-KEY5-KEY6';
+      await switchOn(
+          const DuetSettings(enabled: true, accounts: {'acct-personal'}));
+      status = 401;
+      await uploader().run();
+      expect(requests, hasLength(1));
+      // Kept by a short hash, never the key.
+      final kept = ui.readString(UiStateKeys.duetRefusedKey)!;
+      expect(kept, isNot(contains('KEY1')));
+      final mark = (jsonDecode(kept) as Map)['key'] as String;
+      expect(mark, matches(RegExp(r'^[0-9a-f]{16}$')));
+      expect(mark, await DuetUploader.keyMark(key));
+      expect((await DuetUploader.trouble(ui))?.refused, isTrue);
+
+      for (final after in [
+        const Duration(minutes: 6),
+        const Duration(hours: 2),
+      ]) {
+        now = now.add(after);
+        expect((await uploader().run()).ran, isFalse);
+      }
+      expect(requests, hasLength(1), reason: 'the batch not sent again');
+
+      // Send now still tries, and getting through ends it.
+      status = 200;
+      expect((await uploader().run(force: true)).ran, isTrue);
+      expect(requests, hasLength(2));
+      expect(ui.readString(UiStateKeys.duetRefusedKey), isNull);
+      expect(await DuetUploader.trouble(ui), isNull);
+
+      // A 403 is the key refused too.
+      status = 403;
+      now = now.add(const Duration(minutes: 6));
+      final refused = await uploader().run(force: true);
+      expect(refused.line, 'The connector does not take this upload key.');
+      expect(await DuetUploader.keyRefused(ui, key), isTrue);
+      expect(ui.readString(UiStateKeys.duetFailing), isNull,
+          reason: 'no wait after it: it is not used at all');
+
+      // The same key put in again: still refused. Another: tried at the
+      // next pass.
+      await uploader().keepKey(key);
+      expect(await DuetUploader.keyRefused(ui, key), isTrue);
+      await uploader().keepKey('ABCD-EFGH-JKMN-PQRS-TUVW-XYZ2');
+      expect(ui.readString(UiStateKeys.duetRefusedKey), isNull);
+      status = 200;
+      now = now.add(const Duration(minutes: 6));
+      final from = requests.length;
+      expect((await uploader().run()).ran, isTrue);
+      expect(requests.length, greaterThan(from));
+
+      // Remove key forgets what was wrong: with no key nothing is sent.
+      status = 401;
+      await uploader().run(force: true);
+      expect(await DuetUploader.trouble(ui), isNotNull);
+      await uploader().removeKey();
+      expect(await DuetUploader.trouble(ui), isNull);
+    });
+
+    test('a connector failing: routine passes wait twice as long each time, '
+        'up to an hour; Send now does not wait (#10)', () async {
+      await switchOn(
+          const DuetSettings(enabled: true, accounts: {'acct-personal'}));
+      Future<bool> pass(Duration after) async {
+        now = now.add(after);
+        return (await uploader().run()).ran;
+      }
+
+      status = 503;
+      final began = now;
+      expect((await uploader().run()).ran, isTrue);
+      for (final (wait, failures) in [
+        (const Duration(minutes: 10), 1),
+        (const Duration(minutes: 20), 2),
+        (const Duration(minutes: 40), 3),
+        (const Duration(hours: 1), 4),
+        (const Duration(hours: 1), 5),
+      ]) {
+        expect(await pass(wait - const Duration(minutes: 1)), isFalse,
+            reason: 'after $failures failed');
+        expect(await pass(const Duration(minutes: 1)), isTrue,
+            reason: 'after $failures failed');
+      }
+      final trouble = (await DuetUploader.trouble(ui))!;
+      expect((trouble.refused, trouble.since, trouble.status),
+          (false, began, 503));
+
+      // Send now does not wait; no connection is the same, with no status.
+      final offline = DuetUploader(
+        engine: engine,
+        ui: ui,
+        secrets: secrets,
+        clock: () => now,
+        client: MockClient((_) async => throw Exception('no network')),
+      );
+      expect((await offline.run(force: true)).ran, isTrue);
+      expect((await DuetUploader.trouble(ui))?.status, isNull);
+      expect((await DuetUploader.trouble(ui))?.since, began);
+
+      // A request it would not take: said, waited after the same, and no
+      // refused key.
+      status = 413;
+      now = now.add(const Duration(hours: 1));
+      final large = await uploader().run();
+      expect(large.line, 'The connector refused it (HTTP 413).');
+      expect(ui.readString(UiStateKeys.duetRefusedKey), isNull);
+      expect(await pass(const Duration(minutes: 59)), isFalse);
+
+      // Through: the usual five minutes again.
+      status = 200;
+      expect(await pass(const Duration(minutes: 1)), isTrue);
+      expect(await DuetUploader.trouble(ui), isNull);
+      expect(await pass(const Duration(minutes: 5, seconds: 1)), isTrue);
+    });
+
     test('a refused key or no connection is said, and nothing counted sent',
         () async {
       await switchOn(const DuetSettings(enabled: true, accounts: {'acct-personal'}));
@@ -1894,6 +2014,95 @@ void main() {
           await tester.runAsync<String?>(
               () => secrets.readSecret(DuetUploader.keyName)),
           'abcd-efgh-jkmn-pqrs-tuvw-xyz2');
+    });
+
+    testWidgets('the Settings row says what is wrong in the place of what is '
+        'sent, and the Duet screen what the checks do about it (#10)',
+        (tester) async {
+      tester.view.physicalSize = const Size(800, 2000);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final ui = MemoryUiStateStore();
+      await ui.writeString(
+        UiStateKeys.duet,
+        const DuetSettings(enabled: true, accounts: {'acct-personal'})
+            .toJson(),
+      );
+      final since = DateTime(2026, 12, 14, 9, 5);
+      Future<void> failing(int? status) => ui.writeString(
+            UiStateKeys.duetFailing,
+            jsonEncode({
+              'since': since.toIso8601String(),
+              'failures': 2,
+              'status': ?status,
+            }),
+          );
+      await failing(null);
+      final secrets = MemoryCredentialStore();
+      await secrets.writeSecret(
+          DuetUploader.keyName, 'abcd-efgh-jkmn-pqrs-tuvw-xyz2');
+      final c = ProviderContainer(overrides: [
+        uiStateStoreProvider.overrideWithValue(ui),
+        credentialStoreProvider.overrideWithValue(secrets),
+        mailEngineProvider.overrideWithValue(SampleMailEngine()),
+      ]);
+      addTearDown(c.dispose);
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: c,
+        child: const MaterialApp(home: SettingsScreen()),
+      ));
+      await tester.pumpAndSettle();
+      String row() => tester
+          .widgetList<Text>(find.descendant(
+            of: find.ancestor(
+              of: find.text('Claude (Duet)'),
+              matching: find.byType(ListTile),
+            ),
+            matching: find.byType(Text),
+          ))
+          .last
+          .data!;
+      expect(row(), startsWith("The connector hasn't answered since "));
+      expect(row(), contains('9:05'));
+
+      // Changed while the Duet screen is open (a pass, or Send now there):
+      // said on coming back.
+      Future<void> duetScreen(Future<void> Function() meanwhile) async {
+        await tester.tap(find.text('Claude (Duet)'));
+        await tester.pumpAndSettle();
+        await meanwhile();
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+      }
+
+      await duetScreen(() async {
+        expect(
+            tester
+                .widget<Text>(find.byKey(const ValueKey('duet-trouble')))
+                .data,
+            'Checks try again less often until the connector answers, up '
+            'to once an hour. Send now tries at once.');
+        await failing(503);
+      });
+      expect(row(),
+          startsWith('The connector has answered with an error (503) since '));
+
+      await duetScreen(() => DuetUploader.noteRefused(
+          ui, 'abcd-efgh-jkmn-pqrs-tuvw-xyz2', since));
+      expect(row(), 'The connector refused the upload key');
+
+      await duetScreen(() async {
+        expect(
+            tester
+                .widget<Text>(find.byKey(const ValueKey('duet-trouble')))
+                .data,
+            "Checks don't send with this key, or ask for Duet's meetings, "
+            'until you change it or Send now gets through.');
+        await ui.writeString(UiStateKeys.duetRefusedKey, null);
+        await ui.writeString(UiStateKeys.duetFailing, null);
+      });
+      expect(row(), 'One Inbox sent to your connector');
     });
 
     testWidgets('with nothing waiting, Remove key just removes it (#8)',

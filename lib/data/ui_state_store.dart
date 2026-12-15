@@ -175,6 +175,15 @@ abstract final class UiStateKeys {
   /// both too, and read the same way.
   static const duetUploads = 'duet.uploads.v1';
 
+  /// The upload key the connector refused (401 or 403), by a short hash of
+  /// it, never the key, and since when; and how long the connector has
+  /// been failing otherwise (no answer, a throttle, a server in trouble, a
+  /// request it would not take), how many passes in a row, and its last
+  /// HTTP status. See `DuetUploader.trouble`. Written by the worker and the
+  /// app, uploads and meetings alike for the key, so read the same way.
+  static const duetRefusedKey = 'duet.refused-key.v1';
+  static const duetFailing = 'duet.failing.v1';
+
   /// The meetings Duet asks for (see `takeDuetMeetingsIfDue`): this
   /// device's own name to the connector, a random one, which marks the
   /// requests it has taken; when it last asked; what became of each

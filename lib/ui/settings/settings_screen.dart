@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../data/duet/duet_uploader.dart';
 import '../../domain/account.dart';
 import '../../domain/sync_prefs.dart';
 import '../../state/contact_providers.dart'
@@ -145,22 +146,7 @@ class SettingsScreen extends ConsumerWidget {
             subtitle: "Microsoft calendars in the phone's calendar",
             onTap: () => _open(context, const CalendarSettingsScreen()),
           ),
-          _Row(
-            icon: Icons.auto_awesome_outlined,
-            title: 'Claude (Duet)',
-            subtitle: switch (ref.watch(duetSettingsProvider)) {
-              final d when !d.enabled => 'Off',
-              // Meetings from Duet are on with no Inbox sent.
-              final d when d.accounts.isEmpty =>
-                d.meetingsAccountId == null ? 'Off' : 'Meetings from Duet',
-              final d when d.accounts.length == 1 =>
-                'One Inbox sent to your connector'
-                    '${d.meetingsAccountId == null ? '' : ', and meetings from Duet'}',
-              final d => '${d.accounts.length} Inboxes sent to your connector'
-                  '${d.meetingsAccountId == null ? '' : ', and meetings from Duet'}',
-            },
-            onTap: () => _open(context, const DuetScreen()),
-          ),
+          const _DuetRow(),
           _Row(
             icon: Icons.security,
             title: 'Threat check',
@@ -205,6 +191,72 @@ class SettingsScreen extends ConsumerWidget {
       Navigator.of(context).push(
         MaterialPageRoute<void>(builder: (_) => screen),
       );
+}
+
+/// The Claude (Duet) row: what is sent to the connector, or, while it
+/// lasts, what is wrong with sending it (see `DuetUploader.trouble`): a
+/// routine pass otherwise sends nothing, quietly. That is read as Settings
+/// opens, since the worker writes it too, and again on coming back from
+/// the Duet screen, where a key may have changed or Send now got through.
+class _DuetRow extends ConsumerStatefulWidget {
+  const _DuetRow();
+
+  @override
+  ConsumerState<_DuetRow> createState() => _DuetRowState();
+}
+
+class _DuetRowState extends ConsumerState<_DuetRow> {
+  DuetTrouble? _trouble;
+
+  @override
+  void initState() {
+    super.initState();
+    _read();
+  }
+
+  Future<void> _read() async {
+    final trouble = await DuetUploader.trouble(ref.read(uiStateStoreProvider));
+    if (mounted) setState(() => _trouble = trouble);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final duet = ref.watch(duetSettingsProvider);
+    final trouble = switch (_trouble) {
+      final t? when duet.enabled &&
+              (duet.accounts.isNotEmpty ||
+                  (t.refused && duet.meetingsAccountId != null)) =>
+        duetTroubleLine(
+          t,
+          use24h: MediaQuery.alwaysUse24HourFormatOf(context),
+        ),
+      _ => null,
+    };
+    final meetings = duet.meetingsAccountId == null
+        ? ''
+        : ', and meetings from Duet';
+    return _Row(
+      icon: Icons.auto_awesome_outlined,
+      title: 'Claude (Duet)',
+      subtitle: switch (duet) {
+        final d when !d.enabled => 'Off',
+        _ when trouble != null => trouble,
+        // Meetings from Duet are on with no Inbox sent.
+        final d when d.accounts.isEmpty =>
+          d.meetingsAccountId == null ? 'Off' : 'Meetings from Duet',
+        final d when d.accounts.length == 1 =>
+          'One Inbox sent to your connector$meetings',
+        final d => '${d.accounts.length} Inboxes sent to your connector'
+            '$meetings',
+      },
+      onTap: () async {
+        await Navigator.of(context).push(
+          MaterialPageRoute<void>(builder: (_) => const DuetScreen()),
+        );
+        if (mounted) await _read();
+      },
+    );
+  }
 }
 
 class _SectionHeading extends StatelessWidget {

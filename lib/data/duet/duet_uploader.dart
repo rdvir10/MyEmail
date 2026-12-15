@@ -2,7 +2,7 @@ import 'dart:convert';
 import 'dart:math' show Random;
 
 import 'package:cryptography/cryptography.dart' show Sha256;
-import 'package:flutter/foundation.dart' show debugPrint;
+import 'package:flutter/foundation.dart' show debugPrint, immutable;
 import 'package:http/http.dart' as http;
 
 import '../../domain/duet_settings.dart';
@@ -27,8 +27,53 @@ typedef _Posted = ({String digest, DateTime at});
 /// How the connector answered a request: [problem] null where it took it,
 /// else what went wrong, in a sentence; [answered] false where no answer
 /// came, so an upload may still be on its way to it; [gaveWay] where it gave
-/// an upload way to a clear that came while it had it, keeping none of it.
-typedef _Answer = ({String? problem, bool answered, bool gaveWay});
+/// an upload way to a clear that came while it had it, keeping none of it;
+/// [status] its HTTP status, null where none came.
+typedef _Answer = ({
+  String? problem,
+  bool answered,
+  bool gaveWay,
+  int? status,
+});
+
+/// What is wrong with sending to the connector, for Settings and the Duet
+/// screen: the upload key [refused] (a 401 or 403, to an upload or to
+/// Duet's meetings), or else the connector failing [since] then, with an
+/// error whose HTTP [status] it is, or with no answer at all (null).
+@immutable
+class DuetTrouble {
+  const DuetTrouble({required this.refused, required this.since, this.status});
+
+  final bool refused;
+  final DateTime since;
+  final int? status;
+}
+
+/// What the connector said to one pass's requests, all told.
+class _Heard {
+  /// One answered with a 200.
+  bool taken = false;
+
+  /// One answered with a 401 or 403: the upload key refused.
+  bool refused = false;
+
+  /// One that failed otherwise, and the HTTP status of the last such, null
+  /// where it had no answer.
+  bool failed = false;
+  int? status;
+
+  void add(_Answer answer) {
+    switch (answer.status) {
+      case 200:
+        taken = true;
+      case 401 || 403:
+        refused = true;
+      case final status:
+        failed = true;
+        this.status = status;
+    }
+  }
+}
 
 /// MyEmail's half of the connector for Claude (C:/dev/myemail-duet): the
 /// newest Inbox messages of the accounts ticked in Settings, Claude (Duet),
@@ -87,9 +132,20 @@ class DuetUploader {
   /// goes once: a store emptied by hand still needs Send everything again.
   static const resendAfter = Duration(hours: 3);
 
+  /// The longest a routine pass waits after passes that failed: the wait
+  /// doubles from [run]'s `every` at each failure in a row, up to this.
+  static const longestWait = Duration(hours: 1);
+
   /// Bring the connector up to date, if switched on and [every] has passed
   /// since the last time (or [force]). Never throws: what went wrong is the
   /// answer's line, and kept for the settings screen.
+  ///
+  /// The connector reads the key only once a whole upload has arrived, so
+  /// a pass with a key it refuses, or while it fails, sends the whole batch
+  /// for nothing. A key it refused is not used again by a routine pass
+  /// until it is changed, or Send now ([force]) gets through with it; and
+  /// after passes that failed otherwise, a routine pass waits twice as
+  /// long each time, up to [longestWait], until one gets through.
   Future<DuetResult> run({
     bool force = false,
     Duration every = const Duration(minutes: 5),
@@ -103,6 +159,9 @@ class DuetUploader {
     // key clears what is waiting before it takes the key away
     // ([clearWaiting]).
     if (key.isEmpty) return (ran: false, sent: 0, line: '');
+    if (!force && await keyRefused(ui, key)) {
+      return (ran: false, sent: 0, line: '');
+    }
     // What was sent and when, as the device has it. The worker sends too,
     // through its own copy of the settings, and the app's copy, kept for
     // hours by push, did not have it: the app sent the same mail again.
@@ -115,7 +174,8 @@ class DuetUploader {
     final now = _clock();
     final last =
         DateTime.tryParse(await _readNow(UiStateKeys.duetLastRun) ?? '');
-    if (!force && last != null && now.difference(last) < every && !now.isBefore(last)) {
+    final wait = force ? every : await _waitAfterFailures(every);
+    if (!force && last != null && now.difference(last) < wait && !now.isBefore(last)) {
       return (ran: false, sent: 0, line: '');
     }
     await ui.writeString(UiStateKeys.duetLastRun, now.toIso8601String());
@@ -133,6 +193,7 @@ class DuetUploader {
     // to, whatever the answer: put with the record at the end.
     final cleared = <String>{};
     final sentTo = <String>{};
+    final heard = _Heard();
 
     final client = _given ?? http.Client();
     var sent = 0;
@@ -148,6 +209,7 @@ class DuetUploader {
         stamps,
         cleared,
         problems,
+        heard,
       );
       for (final account in accounts) {
         if (!onIt.contains(account.id)) continue;
@@ -209,6 +271,7 @@ class DuetUploader {
           'messages': messages,
           'keep': ?keep,
         });
+        heard.add(answer);
         if (answer.problem != null || answer.gaveWay) {
           if (answer.problem case final problem?) problems.add(problem);
           // Kept before the answer was lost, or not at all, or given way
@@ -239,6 +302,7 @@ class DuetUploader {
     }
     final kept = await _keepSent(stamps, cleared, sentTo);
     await _keepPosted(posted, changed, kept);
+    await _keepHeard(heard, key, now);
     // A pass that left every account alone says Up to date, which it is.
     final line = switch (sent) {
       _ when problems.isNotEmpty => problems.first,
@@ -280,7 +344,10 @@ class DuetUploader {
       final stamps = await _readStamps();
       final cleared = <String>{};
       final problems = <String>[];
-      await _clear(client, settings, key, gone, stamps, cleared, problems);
+      final heard = _Heard();
+      await _clear(
+          client, settings, key, gone, stamps, cleared, problems, heard);
+      await _keepHeard(heard, key, now);
       final kept = await _keepSent(stamps, cleared, const {});
       await _keepPosted(posted, const {}, kept);
       // Cleared, but kept on the record all the same: an upload of it that
@@ -310,11 +377,165 @@ class DuetUploader {
   Future<void> keepKey(String key) async {
     await secrets.writeSecret(keyName, key);
     await forgetPosted();
+    // Another key than the one refused: tried at the next pass.
+    final refused = await _readRecord(ui, UiStateKeys.duetRefusedKey);
+    if (refused != null && refused['key'] != await keyMark(key)) {
+      await ui.writeString(UiStateKeys.duetRefusedKey, null);
+    }
   }
 
   /// The upload key taken away: for Remove key, once [clearWaiting] is
-  /// done, or Ron would have it go all the same.
-  Future<void> removeKey() => secrets.deleteSecret(keyName);
+  /// done, or Ron would have it go all the same. With no key nothing is
+  /// sent, so what was wrong with sending is forgotten too.
+  Future<void> removeKey() async {
+    await secrets.deleteSecret(keyName);
+    await ui.writeString(UiStateKeys.duetRefusedKey, null);
+    await ui.writeString(UiStateKeys.duetFailing, null);
+  }
+
+  /// A short hash of [key], to know it by without keeping it: the first 16
+  /// hex digits of its SHA-256.
+  static Future<String> keyMark(String key) async {
+    final hash = await Sha256().hash(utf8.encode(key.trim()));
+    return [
+      for (final b in hash.bytes.take(8)) b.toRadixString(16).padLeft(2, '0'),
+    ].join();
+  }
+
+  /// Whether [key] is the one the connector last refused: a routine pass,
+  /// of uploads or of Duet's meetings, does not use it. Never throws.
+  static Future<bool> keyRefused(UiStateStore ui, String key) async {
+    try {
+      final refused = await _readRecord(ui, UiStateKeys.duetRefusedKey);
+      return refused != null && refused['key'] == await keyMark(key);
+    } catch (e) {
+      debugPrint('[myemail] duet: refused key not read: ${e.runtimeType}');
+      return false;
+    }
+  }
+
+  /// [key] refused by the connector, as of [now]: kept by its hash
+  /// ([keyMark]), and since when, unless it is kept already. Never throws.
+  static Future<void> noteRefused(
+    UiStateStore ui,
+    String key,
+    DateTime now,
+  ) async {
+    try {
+      final mark = await keyMark(key);
+      final refused = await _readRecord(ui, UiStateKeys.duetRefusedKey);
+      if (refused != null && refused['key'] == mark) return;
+      await ui.writeString(
+        UiStateKeys.duetRefusedKey,
+        jsonEncode({'key': mark, 'at': now.toIso8601String()}),
+      );
+    } catch (e) {
+      debugPrint('[myemail] duet: refused key not kept: ${e.runtimeType}');
+    }
+  }
+
+  /// The connector took a request with the key: it is refused no more.
+  /// Never throws.
+  static Future<void> noteKeyTaken(UiStateStore ui) async {
+    try {
+      if (await _readRecord(ui, UiStateKeys.duetRefusedKey) == null) return;
+      await ui.writeString(UiStateKeys.duetRefusedKey, null);
+    } catch (e) {
+      debugPrint('[myemail] duet: refused key not forgotten: '
+          '${e.runtimeType}');
+    }
+  }
+
+  /// What is wrong with sending to the connector, as the device has it:
+  /// the key refused, or else the connector failing; null for nothing.
+  /// Never throws.
+  static Future<DuetTrouble?> trouble(UiStateStore ui) async {
+    try {
+      final refused = await _readRecord(ui, UiStateKeys.duetRefusedKey);
+      if (refused != null) {
+        return DuetTrouble(
+          refused: true,
+          since: DateTime.tryParse('${refused['at']}') ?? DateTime.now(),
+        );
+      }
+      final failing = await _readRecord(ui, UiStateKeys.duetFailing);
+      final since = DateTime.tryParse('${failing?['since']}');
+      if (failing == null || since == null) return null;
+      final status = failing['status'];
+      return DuetTrouble(
+        refused: false,
+        since: since,
+        status: status is int ? status : null,
+      );
+    } catch (e) {
+      debugPrint('[myemail] duet: trouble not read: ${e.runtimeType}');
+      return null;
+    }
+  }
+
+  /// What [heard] says of the key and the connector, kept: a key refused
+  /// noted; a pass that failed otherwise counted, for the wait after it
+  /// ([_waitAfterFailures]); one that got through with no failure clears
+  /// both. A pass that asked nothing changes nothing.
+  Future<void> _keepHeard(_Heard heard, String key, DateTime now) async {
+    if (heard.refused) {
+      await noteRefused(ui, key, now);
+      return;
+    }
+    if (heard.failed) {
+      final failing = await _readRecord(ui, UiStateKeys.duetFailing);
+      final failures = failing?['failures'];
+      await ui.writeString(
+        UiStateKeys.duetFailing,
+        jsonEncode({
+          'since': DateTime.tryParse('${failing?['since']}') == null
+              ? now.toIso8601String()
+              : failing!['since'],
+          'failures': (failures is int ? failures : 0) + 1,
+          'status': ?heard.status,
+        }),
+      );
+      return;
+    }
+    if (!heard.taken) return;
+    await noteKeyTaken(ui);
+    if (await _readRecord(ui, UiStateKeys.duetFailing) != null) {
+      await ui.writeString(UiStateKeys.duetFailing, null);
+    }
+  }
+
+  /// How long a routine pass waits since the last: [every], doubled at
+  /// each pass in a row that failed, up to [longestWait].
+  Future<Duration> _waitAfterFailures(Duration every) async {
+    final failing = await _readRecord(ui, UiStateKeys.duetFailing);
+    final failures = failing?['failures'];
+    if (failures is! int || failures < 1) return every;
+    var wait = every;
+    for (var i = 0; i < failures && wait < longestWait; i++) {
+      wait *= 2;
+    }
+    return wait > longestWait ? longestWait : wait;
+  }
+
+  /// A record of [key] kept as JSON, as the device has it; null for none.
+  static Future<Map<Object?, Object?>?> _readRecord(
+    UiStateStore ui,
+    String key,
+  ) async {
+    String? text;
+    try {
+      text = await ui.readFresh(key);
+    } catch (_) {
+      text = ui.readString(key);
+    }
+    if (text == null) return null;
+    try {
+      final j = jsonDecode(text);
+      return j is Map ? j : null;
+    } on FormatException {
+      return null;
+    }
+  }
 
   /// The accounts on the connector, while switched on: those ticked that
   /// are still [here]. Any other sent comes off it, whether unticked,
@@ -336,6 +557,7 @@ class DuetUploader {
     Map<String, String> stamps,
     Set<String> cleared,
     List<String> problems,
+    _Heard heard,
   ) async {
     for (final id in ids) {
       // Nothing of it counted sent from here on, kept so if the pass is
@@ -346,6 +568,7 @@ class DuetUploader {
         'account': {'key': id},
         'clear': true,
       });
+      heard.add(answer);
       if (answer.problem case final problem?) {
         problems.add(problem);
       } else {
@@ -744,19 +967,21 @@ class DuetUploader {
           .timeout(const Duration(seconds: 60));
       final problem = switch (response.statusCode) {
         200 => null,
-        401 => 'The connector does not take this upload key.',
+        401 || 403 => 'The connector does not take this upload key.',
         _ => 'The connector refused it (HTTP ${response.statusCode}).',
       };
       return (
         problem: problem,
         answered: true,
         gaveWay: problem == null && _gaveWay(response.body),
+        status: response.statusCode,
       );
     } catch (e) {
       return (
         problem: 'Could not reach the connector.',
         answered: false,
         gaveWay: false,
+        status: null,
       );
     }
   }

@@ -1410,6 +1410,8 @@ void main() {
       expect((status()?.heard, status()?.at, status()?.added),
           ('key', now, null));
 
+      // Another key put in: asked with again.
+      await secrets.writeSecret(DuetUploader.keyName, 'another key');
       takeStatus = 0;
       now = now.add(const Duration(minutes: 6));
       await meetings().run();
@@ -1530,6 +1532,47 @@ void main() {
       expect(result.took, 0);
       expect(bodies('report'), isEmpty);
       expect(engine.meetings, isEmpty);
+    });
+
+    test('a key refused, to a take or to an upload: routine takes wait '
+        'until it is changed or Send now gets through (#10)', () async {
+      await switchOn();
+      takeStatus = 401;
+      await meetings().run();
+      expect(bodies('take'), hasLength(1));
+      expect(await DuetUploader.keyRefused(ui, _key), isTrue,
+          reason: "the uploads' record, the key being the same");
+      now = now.add(const Duration(minutes: 6));
+      expect((await meetings().run()).ran, isFalse);
+      now = now.add(const Duration(hours: 2));
+      expect((await meetings().run()).ran, isFalse);
+      expect(bodies('take'), hasLength(1));
+
+      // Send now got through with it.
+      await DuetUploader.noteKeyTaken(ui);
+      takeStatus = 200;
+      now = now.add(const Duration(minutes: 6));
+      expect((await meetings().run()).ran, isTrue);
+      expect(bodies('take'), hasLength(2));
+
+      // A 403 is the key refused too.
+      takeStatus = 403;
+      now = now.add(const Duration(minutes: 6));
+      await meetings().run();
+      expect(await DuetUploader.keyRefused(ui, _key), isTrue);
+      await DuetUploader.noteKeyTaken(ui);
+
+      // Refused to an upload: the takes wait as well.
+      await DuetUploader.noteRefused(ui, _key, now);
+      takeStatus = 200;
+      now = now.add(const Duration(minutes: 6));
+      expect((await meetings().run()).ran, isFalse);
+      expect(bodies('take'), hasLength(3));
+      // Asked all the same where it must be, and taken: refused no more.
+      expect((await meetings().run(force: true)).ran, isTrue);
+      expect(await DuetUploader.keyRefused(ui, _key), isFalse);
+      now = now.add(const Duration(minutes: 6));
+      expect((await meetings().run()).ran, isTrue);
     });
 
     test('every five minutes at most', () async {

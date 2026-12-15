@@ -258,6 +258,9 @@ class DuetMeetings {
     if (!settings.enabled || accountId == null) return _notRun;
     final key = (await secrets.readSecret(DuetUploader.keyName))?.trim() ?? '';
     if (key.isEmpty) return _notRun;
+    // A key the connector refused, to an upload or to a take: not asked
+    // with again until it is changed or Send now gets through with it.
+    if (!force && await DuetUploader.keyRefused(ui, key)) return _notRun;
     // Still on this device, and its calendar one the app can write to:
     // the main calendar of an account signed in with Microsoft or Google
     // itself. Otherwise what Duet asked for waits, and expires.
@@ -294,6 +297,12 @@ class DuetMeetings {
       final taken = await _take(client, base, key, device);
       heard = taken.heard;
       answered = taken.status;
+      // Kept with the uploads' word on the key, which is the same.
+      if (heard == 'key') {
+        await DuetUploader.noteRefused(ui, key, now);
+      } else if (heard == 'ok') {
+        await DuetUploader.noteKeyTaken(ui);
+      }
       final requests = taken.requests;
       took = requests.length;
       // Each one's first sight kept before anything is tried.
@@ -500,7 +509,9 @@ class DuetMeetings {
           '${response.statusCode}');
       return (
         requests: const <DuetMeetingRequest>[],
-        heard: response.statusCode == 401 ? 'key' : 'error',
+        heard: response.statusCode == 401 || response.statusCode == 403
+            ? 'key'
+            : 'error',
         status: response.statusCode,
       );
     }
@@ -857,9 +868,9 @@ class _Seen {
 
 /// What the Duet screen says of the meetings: how the connector answered
 /// the last ask ([heard]: "ok"; "key" where it refused the upload key, a
-/// 401; "error" for any other answer but 200, its HTTP [status] with it;
-/// "silent" where none came, no connection or no answer in time) and when
-/// ([at]), and when this device last added one ([added]).
+/// 401 or 403; "error" for any other answer but 200, its HTTP [status]
+/// with it; "silent" where none came, no connection or no answer in time)
+/// and when ([at]), and when this device last added one ([added]).
 @immutable
 class DuetMeetingsStatus {
   const DuetMeetingsStatus({
