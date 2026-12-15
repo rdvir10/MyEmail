@@ -473,6 +473,18 @@ class DuetUploader {
     }
   }
 
+  /// The accounts on the record of what is on the connector, as the device
+  /// has it: one no longer sent is a clear still waiting. Never throws.
+  static Future<Set<String>> accountsOnRecord(UiStateStore ui) async {
+    try {
+      final sent = await _readRecord(ui, UiStateKeys.duetSent);
+      return {for (final id in sent?.keys ?? const <Object?>[]) '$id'};
+    } catch (e) {
+      debugPrint('[myemail] duet: record not read: ${e.runtimeType}');
+      return {};
+    }
+  }
+
   /// What [heard] says of the key and the connector, kept: a key refused
   /// noted; a pass that failed otherwise counted, for the wait after it
   /// ([_waitAfterFailures]); one that got through with no failure clears

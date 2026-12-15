@@ -2105,6 +2105,72 @@ void main() {
       expect(row(), 'One Inbox sent to your connector');
     });
 
+    testWidgets('switched off, or no Inbox ticked, the Settings row says a '
+        'clear whose last try failed is still waiting (#10)', (tester) async {
+      tester.view.physicalSize = const Size(800, 2000);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final ui = MemoryUiStateStore();
+      // Personal on the connector, its clear tried and failed.
+      await ui.writeString(
+          UiStateKeys.duetSent, jsonEncode({'acct-personal': <String>[]}));
+      await ui.writeString(
+        UiStateKeys.duetFailing,
+        jsonEncode({
+          'since': DateTime(2026, 12, 14, 9, 5).toIso8601String(),
+          'failures': 1,
+        }),
+      );
+      Future<String> row(DuetSettings settings) async {
+        await ui.writeString(UiStateKeys.duet, settings.toJson());
+        final c = ProviderContainer(overrides: [
+          uiStateStoreProvider.overrideWithValue(ui),
+          mailEngineProvider.overrideWithValue(SampleMailEngine()),
+        ]);
+        addTearDown(c.dispose);
+        // Settings opened afresh each time, as it reads them as it opens.
+        await tester.pumpWidget(const SizedBox());
+        await tester.pumpWidget(UncontrolledProviderScope(
+          container: c,
+          child: const MaterialApp(home: SettingsScreen()),
+        ));
+        await tester.pumpAndSettle();
+        return tester
+            .widgetList<Text>(find.descendant(
+              of: find.ancestor(
+                of: find.text('Claude (Duet)'),
+                matching: find.byType(ListTile),
+              ),
+              matching: find.byType(Text),
+            ))
+            .last
+            .data!;
+      }
+
+      const notYet = 'Off. Not yet cleared from your connector';
+      expect(await row(const DuetSettings(accounts: {'acct-personal'})),
+          notYet);
+      expect(await row(const DuetSettings(enabled: true)), notYet);
+      expect(
+          await row(const DuetSettings(
+              enabled: true, meetingsAccountId: 'acct-side')),
+          'Meetings from Duet. Not yet cleared from your connector');
+      // Still sent: no clear waits, and the failure itself is said.
+      expect(
+          await row(const DuetSettings(
+              enabled: true, accounts: {'acct-personal'})),
+          startsWith("The connector hasn't answered since "));
+
+      // Cleared, or nothing failed: plain Off.
+      await ui.writeString(UiStateKeys.duetFailing, null);
+      expect(await row(const DuetSettings()), 'Off');
+      await DuetUploader.noteRefused(ui, 'abcd-efgh-jkmn-pqrs-tuvw-xyz2',
+          DateTime(2026, 12, 14, 9, 5));
+      await ui.writeString(UiStateKeys.duetSent, '{}');
+      expect(await row(const DuetSettings()), 'Off');
+    });
+
     testWidgets('with nothing waiting, Remove key just removes it (#8)',
         (tester) async {
       final requests = <http.Request>[];

@@ -195,9 +195,12 @@ class SettingsScreen extends ConsumerWidget {
 
 /// The Claude (Duet) row: what is sent to the connector, or, while it
 /// lasts, what is wrong with sending it (see `DuetUploader.trouble`): a
-/// routine pass otherwise sends nothing, quietly. That is read as Settings
-/// opens, since the worker writes it too, and again on coming back from
-/// the Duet screen, where a key may have changed or Send now got through.
+/// routine pass otherwise sends nothing, quietly. Switched off, or with no
+/// Inbox ticked, a clear still waiting after a try that failed is said
+/// too: what was sent stays on the connector meanwhile. That is read as
+/// Settings opens, since the worker writes it too, and again on coming back
+/// from the Duet screen, where a key may have changed or Send now got
+/// through.
 class _DuetRow extends ConsumerStatefulWidget {
   const _DuetRow();
 
@@ -208,6 +211,9 @@ class _DuetRow extends ConsumerStatefulWidget {
 class _DuetRowState extends ConsumerState<_DuetRow> {
   DuetTrouble? _trouble;
 
+  /// The accounts on the record of what is on the connector.
+  Set<String> _onRecord = const {};
+
   @override
   void initState() {
     super.initState();
@@ -215,8 +221,14 @@ class _DuetRowState extends ConsumerState<_DuetRow> {
   }
 
   Future<void> _read() async {
-    final trouble = await DuetUploader.trouble(ref.read(uiStateStoreProvider));
-    if (mounted) setState(() => _trouble = trouble);
+    final ui = ref.read(uiStateStoreProvider);
+    final trouble = await DuetUploader.trouble(ui);
+    final onRecord = await DuetUploader.accountsOnRecord(ui);
+    if (!mounted) return;
+    setState(() {
+      _trouble = trouble;
+      _onRecord = onRecord;
+    });
   }
 
   @override
@@ -235,15 +247,21 @@ class _DuetRowState extends ConsumerState<_DuetRow> {
     final meetings = duet.meetingsAccountId == null
         ? ''
         : ', and meetings from Duet';
+    // A clear still waiting, its last try failed: on the record, no longer
+    // sent, and the connector refusing or failing.
+    final notCleared = _trouble != null &&
+        _onRecord.any((id) => !duet.enabled || !duet.accounts.contains(id));
+    const notYet = '. Not yet cleared from your connector';
     return _Row(
       icon: Icons.auto_awesome_outlined,
       title: 'Claude (Duet)',
       subtitle: switch (duet) {
-        final d when !d.enabled => 'Off',
+        final d when !d.enabled => notCleared ? 'Off$notYet' : 'Off',
         _ when trouble != null => trouble,
         // Meetings from Duet are on with no Inbox sent.
         final d when d.accounts.isEmpty =>
-          d.meetingsAccountId == null ? 'Off' : 'Meetings from Duet',
+          '${d.meetingsAccountId == null ? 'Off' : 'Meetings from Duet'}'
+              '${notCleared ? notYet : ''}',
         final d when d.accounts.length == 1 =>
           'One Inbox sent to your connector$meetings',
         final d => '${d.accounts.length} Inboxes sent to your connector'
