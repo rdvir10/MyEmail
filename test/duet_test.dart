@@ -41,6 +41,17 @@ class _HeldSecrets extends MemoryCredentialStore {
   }
 }
 
+/// Secrets in memory, whose reads wait for [gate] while there is one.
+class _SlowSecrets extends MemoryCredentialStore {
+  Completer<void>? gate;
+
+  @override
+  Future<String?> readSecret(String accountId) async {
+    await gate?.future;
+    return super.readSecret(accountId);
+  }
+}
+
 /// A pass stopped on its way at the upload of [account] (its clear, where
 /// [clear]): [reached] once it is sent, kept by the connector once [go]
 /// completes, and [kept] then.
@@ -1805,6 +1816,84 @@ void main() {
       expect(await keptKey(tester, secrets), isNull);
       expect(find.text('Upload key removed. What was not cleared stays on '
           'your connector.'), findsOneWidget);
+    });
+
+    testWidgets('Send now waits for the kept key, and never puts nothing in '
+        'its place (#9)', (tester) async {
+      tester.view.physicalSize = const Size(1000, 1600);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final engine = SampleMailEngine();
+      final ui = MemoryUiStateStore();
+      await ui.writeString(
+        UiStateKeys.duet,
+        const DuetSettings(enabled: true, accounts: {'acct-personal'})
+            .toJson(),
+      );
+      final secrets = _SlowSecrets();
+      await secrets.writeSecret(
+          DuetUploader.keyName, 'abcd-efgh-jkmn-pqrs-tuvw-xyz2');
+      secrets.gate = Completer<void>();
+      final requests = <http.Request>[];
+      final c = ProviderContainer(overrides: [
+        uiStateStoreProvider.overrideWithValue(ui),
+        credentialStoreProvider.overrideWithValue(secrets),
+        mailEngineProvider.overrideWithValue(engine),
+        duetUploaderProvider.overrideWith((ref) => DuetUploader(
+              engine: engine,
+              ui: ui,
+              secrets: secrets,
+              client: MockClient((r) async {
+                requests.add(r);
+                return http.Response('{}', 200);
+              }),
+            )),
+      ]);
+      addTearDown(c.dispose);
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: c,
+        child: const MaterialApp(home: DuetScreen()),
+      ));
+      await tester.pump();
+
+      // The kept key not read yet: Send now and Send everything again wait.
+      final send = find.byKey(const ValueKey('duet-send'));
+      final again = find.byKey(const ValueKey('duet-again'));
+      ButtonStyleButton sendButton() => tester.widget<ButtonStyleButton>(send);
+      expect(sendButton().onPressed, isNull);
+      expect(tester.widget<TextButton>(again).onPressed, isNull);
+      await tester.tap(send, warnIfMissed: false);
+      await tester.pump();
+      expect(requests, isEmpty);
+
+      secrets.gate!.complete();
+      secrets.gate = null;
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)));
+      await tester.pumpAndSettle();
+      expect(sendButton().onPressed, isNotNull);
+      expect(tester.widget<TextButton>(again).onPressed, isNotNull);
+      expect(
+          await tester.runAsync<String?>(
+              () => secrets.readSecret(DuetUploader.keyName)),
+          'abcd-efgh-jkmn-pqrs-tuvw-xyz2',
+          reason: 'the kept key still there');
+
+      // The field emptied, then Send now: sent with the kept key, which
+      // stays.
+      await tester.enterText(find.byKey(const ValueKey('duet-key')), '');
+      await tester.tap(send);
+      await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 200)));
+      await tester.pumpAndSettle();
+      expect(requests, isNotEmpty);
+      expect(requests.first.headers['X-MyEmail-Upload-Key'],
+          'abcd-efgh-jkmn-pqrs-tuvw-xyz2');
+      expect(
+          await tester.runAsync<String?>(
+              () => secrets.readSecret(DuetUploader.keyName)),
+          'abcd-efgh-jkmn-pqrs-tuvw-xyz2');
     });
 
     testWidgets('with nothing waiting, Remove key just removes it (#8)',

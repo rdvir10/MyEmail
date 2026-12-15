@@ -228,6 +228,10 @@ class _DuetScreenState extends ConsumerState<DuetScreen> {
     String at(DateTime t) =>
         '${formatDay(t)}, ${formatClock(t, use24h: use24h)}';
     final status = _status;
+    // Not before the kept key is in the field: Send now keeps the field
+    // first, and one tapped at once used to put nothing in the kept key's
+    // place.
+    final canSend = _keyLoaded && !_sending;
     // One line of the last ask for meetings, while a calendar is named.
     final asked = _meetings;
     final meetingsLine = settings.meetingsAccountId == null || asked == null
@@ -363,7 +367,7 @@ class _DuetScreenState extends ConsumerState<DuetScreen> {
               children: [
                 FilledButton.icon(
                   key: const ValueKey('duet-send'),
-                  onPressed: _sending ? null : _send,
+                  onPressed: canSend ? _send : null,
                   icon: _sending
                       ? const SizedBox.square(
                           dimension: 16,
@@ -374,7 +378,7 @@ class _DuetScreenState extends ConsumerState<DuetScreen> {
                 ),
                 TextButton(
                   key: const ValueKey('duet-again'),
-                  onPressed: _sending ? null : () => _send(again: true),
+                  onPressed: canSend ? () => _send(again: true) : null,
                   child: const Text('Send everything again'),
                 ),
               ],
