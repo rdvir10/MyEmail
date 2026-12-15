@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -51,6 +52,29 @@ class _SlowSecrets extends MemoryCredentialStore {
     await gate?.future;
     return super.readSecret(accountId);
   }
+}
+
+/// Secrets in memory, whose reads, writes or deletes fail while told to,
+/// as the phone's Keystore may.
+class _FailingSecrets extends MemoryCredentialStore {
+  bool reads = false;
+  bool writes = false;
+  bool deletes = false;
+
+  static Never _fail() => throw PlatformException(
+      code: 'KeyStoreException', message: 'the Keystore would not');
+
+  @override
+  Future<String?> readSecret(String accountId) async =>
+      reads ? _fail() : super.readSecret(accountId);
+
+  @override
+  Future<void> writeSecret(String accountId, String secret) async =>
+      writes ? _fail() : super.writeSecret(accountId, secret);
+
+  @override
+  Future<void> deleteSecret(String accountId) async =>
+      deletes ? _fail() : super.deleteSecret(accountId);
 }
 
 /// A pass stopped on its way at the upload of [account] (its clear, where
@@ -1890,6 +1914,7 @@ void main() {
       WidgetTester tester, {
       required List<http.Request> requests,
       required Future<http.Response> Function() answer,
+      MemoryCredentialStore? store,
     }) async {
       tester.view.physicalSize = const Size(1000, 1600);
       tester.view.devicePixelRatio = 1.0;
@@ -1904,7 +1929,7 @@ void main() {
       );
       await ui.writeString(
           UiStateKeys.duetSent, jsonEncode({'acct-personal': ['m1']}));
-      final secrets = MemoryCredentialStore();
+      final secrets = store ?? MemoryCredentialStore();
       await secrets.writeSecret(
           DuetUploader.keyName, 'abcd-efgh-jkmn-pqrs-tuvw-xyz2');
       final c = ProviderContainer(overrides: [
@@ -2408,6 +2433,8 @@ void main() {
       WidgetTester tester, {
       required int Function() status,
       bool settings = false,
+      MemoryCredentialStore? store,
+      List<http.Request>? requests,
     }) async {
       tester.view.physicalSize = const Size(800, 2000);
       tester.view.devicePixelRatio = 1.0;
@@ -2425,7 +2452,7 @@ void main() {
         const DuetSettings(enabled: true, accounts: {'acct-personal'})
             .toJson(),
       );
-      final secrets = MemoryCredentialStore();
+      final secrets = store ?? MemoryCredentialStore();
       await secrets.writeSecret(
           DuetUploader.keyName, 'abcd-efgh-jkmn-pqrs-tuvw-xyz2');
       final c = ProviderContainer(overrides: [
@@ -2436,8 +2463,10 @@ void main() {
               engine: engine,
               ui: ui,
               secrets: secrets,
-              client: MockClient(
-                  (_) async => http.Response('{}', status())),
+              client: MockClient((r) async {
+                requests?.add(r);
+                return http.Response('{}', status());
+              }),
             )),
       ]);
       addTearDown(c.dispose);
@@ -2585,6 +2614,85 @@ void main() {
               'connector: to clear it, put the key back and switch Duet '
               'off.'),
           findsOneWidget);
+    });
+
+    testWidgets('Send now ends, and says why, when the phone will not read '
+        'or keep the key (#18)', (tester) async {
+      // Thrown, the Keystore's error left Send now spinning, and both
+      // buttons off, until the screen was closed.
+      final secrets = _FailingSecrets()..reads = true;
+      final requests = <http.Request>[];
+      await duetOn(tester,
+          status: () => 200, store: secrets, requests: requests);
+      final send = find.byKey(const ValueKey('duet-send'));
+      ButtonStyleButton sendButton() => tester.widget<ButtonStyleButton>(send);
+      expect(find.text(DuetUploader.keyNotRead), findsOneWidget,
+          reason: 'said under the field as the screen opens');
+
+      await tapAndWait(tester, send);
+      expect(sendButton().onPressed, isNotNull);
+      expect(find.byType(CircularProgressIndicator), findsNothing);
+      expect(tester.widget<Text>(find.byKey(const ValueKey('duet-status'))).data,
+          startsWith('The upload key could not be read. · '));
+      expect(requests, isEmpty);
+
+      // A new key typed that the phone will not keep: not sent with the
+      // old one.
+      secrets
+        ..reads = false
+        ..writes = true;
+      await tester.enterText(
+          find.byKey(const ValueKey('duet-key')), 'bcde-fghj-kmnp-qrst-uvwx-yz23');
+      await tapAndWait(tester, send);
+      expect(sendButton().onPressed, isNotNull);
+      expect(find.byType(CircularProgressIndicator), findsNothing);
+      expect(find.text('The upload key could not be saved.'), findsOneWidget);
+      expect(requests, isEmpty);
+
+      secrets.writes = false;
+      await tapAndWait(tester, send);
+      expect(requests, isNotEmpty);
+      expect(requests.first.headers['X-MyEmail-Upload-Key'],
+          'bcde-fghj-kmnp-qrst-uvwx-yz23');
+      expect(find.text('The upload key could not be saved.'), findsNothing);
+    });
+
+    testWidgets('Remove key ends, and says why, when the phone will not read '
+        'or remove the key (#18)', (tester) async {
+      final requests = <http.Request>[];
+      final secrets = _FailingSecrets();
+      await clearWaiting(
+        tester,
+        requests: requests,
+        answer: () async => http.Response('{}', 200),
+        store: secrets,
+      );
+      final remove = find.byKey(const ValueKey('duet-remove-key'));
+      final send = find.byKey(const ValueKey('duet-send'));
+
+      secrets.reads = true;
+      await tapAndWait(tester, remove);
+      expect(
+          find.text('The upload key could not be read. What was sent is '
+              'still on your connector, and clearing it needs the key. Keep '
+              'the key and try again later, or remove it anyway.'),
+          findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('duet-remove-keep')));
+      await tester.pumpAndSettle();
+      expect(requests, isEmpty);
+      expect(tester.widget<ButtonStyleButton>(send).onPressed, isNotNull);
+
+      secrets
+        ..reads = false
+        ..deletes = true;
+      await tapAndWait(tester, remove);
+      expect(requests, hasLength(1), reason: 'cleared first, as ever');
+      expect(find.text('The upload key could not be removed.'), findsOneWidget);
+      expect(find.textContaining('Upload key removed'), findsNothing);
+      expect(tester.widget<ButtonStyleButton>(send).onPressed, isNotNull);
+      expect(find.byType(CircularProgressIndicator), findsNothing);
+      expect(remove, findsOneWidget);
+      expect(await keptKey(tester, secrets), 'abcd-efgh-jkmn-pqrs-tuvw-xyz2');
     });
   });
 }

@@ -55,6 +55,11 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
   String? _storedKey;
   bool _keyLoaded = false;
 
+  /// What went wrong with the phone's secure storage, the last time the
+  /// key was read, kept or removed here: under the key field until it
+  /// works.
+  String? _keyProblem;
+
   /// Taken at the start: the field is kept as the screen closes, when the
   /// providers can no longer be read.
   late final DuetUploader _uploader;
@@ -98,11 +103,13 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
     });
     _uploader = ref.read(duetUploaderProvider);
     _readTrouble();
+    var unread = false;
     ref
         .read(credentialStoreProvider)
         .readSecret(DuetUploader.keyName)
         .then<String?>((key) => key, onError: (Object e) {
       debugPrint('[myemail] duet: key not read: ${e.runtimeType}');
+      unread = true;
       return null;
     }).then((key) {
       if (!mounted) return;
@@ -111,6 +118,7 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
         _keyLoaded = true;
         _storedKey = kept.isEmpty ? null : kept;
         if (_key.text.isEmpty) _key.text = kept;
+        if (unread) _keyProblem = DuetUploader.keyNotRead;
       });
     });
   }
@@ -148,11 +156,7 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
   Future<void> _keepThenLeave() async {
     if (_leaving) return;
     _leaving = true;
-    try {
-      await _saveTyped();
-    } catch (e) {
-      debugPrint('[myemail] duet: key not kept: ${e.runtimeType}');
-    }
+    await _saveTyped();
     if (mounted) Navigator.of(context).pop();
   }
 
@@ -190,11 +194,30 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
   /// the one kept: an empty field never takes the kept key away, as it
   /// used to with the last keystroke, before a clear still waiting could
   /// use it. Nor anything before the kept key has been read.
-  Future<void> _saveTyped() async {
-    if (!_keyLoaded || !_typedOther) return;
+  ///
+  /// False where the phone's secure storage would not keep it: said under
+  /// the field. Never throws: thrown, Send now spun for ever.
+  Future<bool> _saveTyped() async {
+    if (!_keyLoaded || !_typedOther) return true;
     final typed = _key.text.trim();
+    final was = _storedKey;
     _storedKey = typed;
-    await _uploader.keepKey(typed);
+    try {
+      await _uploader.keepKey(typed);
+    } catch (e) {
+      debugPrint('[myemail] duet: key not kept: ${e.runtimeType}');
+      if (_storedKey == typed) _storedKey = was;
+      _sayKey('The upload key could not be saved.');
+      return false;
+    }
+    _sayKey(null);
+    return true;
+  }
+
+  /// [problem] said under the key field, or nothing where null.
+  void _sayKey(String? problem) {
+    if (!mounted || _keyProblem == problem) return;
+    setState(() => _keyProblem = problem);
   }
 
   /// Whether the field holds a key other than the one kept, as the
@@ -206,14 +229,30 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
         typed != DuetUploader.typedKey(_storedKey ?? '');
   }
 
+  /// [work], with Send now spinning and the buttons off until it ends,
+  /// however it ends: one that threw (the phone's secure storage failing)
+  /// left them so until the screen was closed.
+  Future<void> _busy(String what, Future<void> Function() work) async {
+    setState(() => _sending = true);
+    try {
+      await work();
+    } catch (e) {
+      debugPrint('[myemail] duet: $what stopped: ${e.runtimeType}');
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
   /// Remove key: the clears waiting done first, while the key still works
   /// (see [DuetUploader.clearWaiting]), then the key taken away. One that
   /// cannot be done keeps the key, and Ron is told why and asked.
-  Future<void> _removeKey() async {
-    setState(() => _sending = true);
+  Future<void> _removeKey() => _busy('Remove key', _clearThenRemove);
+
+  Future<void> _clearThenRemove() async {
     final cleared = await _uploader.clearWaiting();
     if (!mounted) return;
     unawaited(_readTrouble());
+    // Not spinning behind the question.
     setState(() {
       _sending = false;
       if (cleared.waiting > 0) _status = _readStatus();
@@ -244,7 +283,14 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
       );
       if (anyway != true || !mounted) return;
     }
-    await _uploader.removeKey();
+    try {
+      await _uploader.removeKey();
+    } catch (e) {
+      debugPrint('[myemail] duet: key not removed: ${e.runtimeType}');
+      _sayKey('The upload key could not be removed.');
+      return;
+    }
+    _sayKey(null);
     // Still on the connector: the accounts still sent, switched on.
     final left = await DuetUploader.accountsOnRecord(_uploader.ui);
     if (!mounted) return;
@@ -269,8 +315,10 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
       ));
   }
 
-  Future<void> _send({bool again = false}) async {
-    setState(() => _sending = true);
+  Future<void> _send({bool again = false}) =>
+      _busy('Send now', () => _sendNow(again: again));
+
+  Future<void> _sendNow({required bool again}) async {
     final uploader = _uploader;
     // Duet's meetings too, where a calendar is named: with no Inbox sent,
     // the take is the only request made with the key, so the only way Send
@@ -284,7 +332,8 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
             keeper: ref.read(calendarKeeperProvider),
             ui: ref.read(uiStateStoreProvider),
           );
-    await _saveTyped();
+    // A key typed that could not be kept: not sent with the old one.
+    if (!await _saveTyped()) return;
     if (again) await uploader.forgetSent();
     final result = await uploader.run(force: true);
     if (meetings != null) {
@@ -312,10 +361,7 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
     }
     if (!mounted) return;
     unawaited(_readTrouble());
-    setState(() {
-      _sending = false;
-      _status = result.ran ? _readStatus() : _status;
-    });
+    if (result.ran) setState(() => _status = _readStatus());
     if (!result.ran) {
       ScaffoldMessenger.of(context)
         ..hideCurrentSnackBar()
@@ -432,6 +478,9 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
                                 'leave this screen.'
                             : null,
                 helperMaxLines: 2,
+                // The phone's secure storage failing, until it works.
+                errorText: _keyProblem,
+                errorMaxLines: 2,
                 suffixIcon: IconButton(
                   tooltip: _showKey ? 'Hide the key' : 'Show the key',
                   icon: Icon(_showKey ? Icons.visibility_off : Icons.visibility),

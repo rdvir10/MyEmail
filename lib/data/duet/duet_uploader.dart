@@ -136,6 +136,10 @@ class DuetUploader {
   /// doubles from [run]'s `every` at each failure in a row, up to this.
   static const longestWait = Duration(hours: 1);
 
+  /// What a pass, or a clear, says where the phone's secure storage would
+  /// not give the upload key.
+  static const keyNotRead = 'The upload key could not be read.';
+
   /// Bring the connector up to date, if switched on and [every] has passed
   /// since the last time (or [force]). Never throws: what went wrong is the
   /// answer's line, and kept for the settings screen.
@@ -154,14 +158,6 @@ class DuetUploader {
     // began, after a mail check that can take minutes, and could still have
     // an account Ron had unticked since. Read again as each account goes.
     final settings = await _readSettings();
-    final key = (await secrets.readSecret(keyName))?.trim() ?? '';
-    // With no key nothing is sent, nor cleared: the Duet screen's Remove
-    // key clears what is waiting before it takes the key away
-    // ([clearWaiting]).
-    if (key.isEmpty) return (ran: false, sent: 0, line: '');
-    if (!force && await keyRefused(ui, key, server: settings.server)) {
-      return (ran: false, sent: 0, line: '');
-    }
     // What was sent and when, as the device has it. The worker sends too,
     // through its own copy of the settings, and the app's copy, kept for
     // hours by push, did not have it: the app sent the same mail again.
@@ -177,6 +173,24 @@ class DuetUploader {
     final wait =
         force ? every : await _waitAfterFailures(every, settings.server);
     if (!force && last != null && now.difference(last) < wait && !now.isBefore(last)) {
+      return (ran: false, sent: 0, line: '');
+    }
+    final String key;
+    try {
+      key = (await secrets.readSecret(keyName))?.trim() ?? '';
+    } catch (e) {
+      // The phone's secure storage failing: said, not thrown. Thrown, Send
+      // now spun for ever, and the Duet screen said nothing.
+      debugPrint('[myemail] duet: key not read: ${e.runtimeType}');
+      await ui.writeString(UiStateKeys.duetLastRun, now.toIso8601String());
+      await _keepStatus(now, keyNotRead, ok: false);
+      return (ran: true, sent: 0, line: keyNotRead);
+    }
+    // With no key nothing is sent, nor cleared: the Duet screen's Remove
+    // key clears what is waiting before it takes the key away
+    // ([clearWaiting]).
+    if (key.isEmpty) return (ran: false, sent: 0, line: '');
+    if (!force && await keyRefused(ui, key, server: settings.server)) {
       return (ran: false, sent: 0, line: '');
     }
     await ui.writeString(UiStateKeys.duetLastRun, now.toIso8601String());
@@ -328,7 +342,6 @@ class DuetUploader {
     final client = _given ?? http.Client();
     try {
       final settings = await _readSettings();
-      final key = (await secrets.readSecret(keyName))?.trim() ?? '';
       final sentIds = await _readSent();
       final accounts = await engine.loadAccounts();
       final onIt = _onIt(settings, {for (final a in accounts) a.id});
@@ -338,6 +351,13 @@ class DuetUploader {
       ];
       waiting = gone.length;
       if (gone.isEmpty) return (waiting: 0, problem: null);
+      final String key;
+      try {
+        key = (await secrets.readSecret(keyName))?.trim() ?? '';
+      } catch (e) {
+        debugPrint('[myemail] duet: key not read: ${e.runtimeType}');
+        return (waiting: waiting, problem: keyNotRead);
+      }
       if (key.isEmpty) {
         return (waiting: waiting, problem: 'There is no upload key.');
       }
