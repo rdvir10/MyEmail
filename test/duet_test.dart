@@ -3016,9 +3016,7 @@ void main() {
       // new address kept, with nothing on it.
       await tester.enterText(address, 'https://new.example/');
       await tester.pump();
-      expect(
-          find.text('Saved when you tap Done or Send now, or leave this '
-              'screen.'),
+      expect(find.text('Saved when you tap Done or Send now, or go back.'),
           findsOneWidget);
       await tester.testTextInput.receiveAction(TextInputAction.done);
       await settle(tester);
@@ -3059,8 +3057,7 @@ void main() {
     });
 
     testWidgets('an old connector that cannot be cleared: asked before the '
-        'address changes, saying what stays there; as the app leaves, left '
-        'as it was (#20)', (tester) async {
+        'address changes, saying what stays there (#20)', (tester) async {
       var status = 200;
       final requests = <http.Request>[];
       final c = await duetOn(tester,
@@ -3075,26 +3072,6 @@ void main() {
           'address and try again later, or change it anyway: it then stays '
           'there.';
       status = 503;
-
-      // The app leaves the front: nobody to ask, so the address stays.
-      await tester.enterText(address, 'https://new.example');
-      await tester.pump();
-      final binding = tester.binding;
-      addTearDown(() {
-        binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
-        binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-      });
-      binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
-      binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
-      binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
-      await settle(tester);
-      expect(find.text(asked), findsNothing);
-      expect(requests.last.url.host, 'old.example', reason: 'tried');
-      expect(savedServer(c), 'https://old.example');
-      binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
-      binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
-      binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-      await tester.pumpAndSettle();
 
       // Done: asked. Kept, the field says the old one again.
       await tester.enterText(address, 'https://new.example');
@@ -3125,6 +3102,65 @@ void main() {
                   find.byKey(const ValueKey('duet-send')))
               .onPressed,
           isNotNull);
+    });
+
+    testWidgets('an address half typed is never kept as the app leaves the '
+        'front or the screen closes; Send now says why it sends nothing '
+        '(#20)', (tester) async {
+      // Any https host half typed counts as an address: kept as Ron went
+      // to copy the rest of it, the working connector was cleared, and
+      // the next pass sent the key and the mail to the half.
+      final requests = <http.Request>[];
+      final c = await duetOn(tester,
+          status: () => 200,
+          requests: requests,
+          server: 'https://myemail-duet.example');
+      await tapAndWait(tester, find.byKey(const ValueKey('duet-send')));
+      final address = find.byKey(const ValueKey('duet-server'));
+      final before = requests.length;
+      Future<Set<String>> onRecord() => DuetUploader.accountsOnRecord(
+          c.read(uiStateStoreProvider));
+
+      await tester.enterText(address, 'https://myemail-du');
+      await tester.pump();
+      expect(find.text('Saved when you tap Done or Send now, or go back.'),
+          findsOneWidget);
+      final binding = tester.binding;
+      addTearDown(() {
+        binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+        binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      });
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await settle(tester);
+      expect(requests, hasLength(before), reason: 'nothing cleared');
+      expect(savedServer(c), 'https://myemail-duet.example');
+      expect(await tester.runAsync(onRecord), {'acct-personal'});
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextField>(address).controller!.text,
+          'https://myemail-du', reason: 'still there to finish');
+
+      // Send now with no address in the field: nothing sent, and said.
+      await tester.enterText(address, 'myemail-duet.example');
+      await tapAndWait(tester, find.byKey(const ValueKey('duet-send')));
+      expect(requests, hasLength(before));
+      expect(
+          find.text('Not sent: the connector address must start with '
+              'https://'),
+          findsOneWidget);
+
+      // The screen closed with one half typed: not kept either.
+      await tester.enterText(address, 'https://myemail-du');
+      await tester.pump();
+      await tester.pumpWidget(const SizedBox());
+      await settle(tester);
+      expect(requests, hasLength(before));
+      expect(savedServer(c), 'https://myemail-duet.example');
+      expect(await tester.runAsync(onRecord), {'acct-personal'});
     });
   });
 }

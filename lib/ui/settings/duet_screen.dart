@@ -65,17 +65,21 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
   /// providers can no longer be read.
   late final DuetUploader _uploader;
 
-  /// The settings, taken at the start for the same reason: the address
-  /// field is kept as the screen closes too.
+  /// The settings, taken at the start for the same reason: an address
+  /// being kept as Back closes the screen is kept after it has gone.
   late final DuetSettingsNotifier _settings;
 
   /// The connector's address as it is kept: the field is kept only where
   /// it says another ([_addressOther]).
   late String _savedServer;
 
-  /// The address typed being kept, while it is: one at a time, as the app
-  /// leaving the front (hidden, then paused) asks twice.
+  /// The address typed being kept, while it is: one at a time, as Done,
+  /// Send now and Back may each start one.
   Future<bool>? _moving;
+
+  /// What went wrong keeping the address typed: under the field until it
+  /// is kept.
+  String? _addressProblem;
 
   /// Back taken, the key typed being kept first: see [build].
   bool _leaving = false;
@@ -141,20 +145,20 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    // An address or a key typed and not yet kept, kept as the screen
-    // closes.
-    unawaited(_keepTyped(ask: false));
+    // A key typed and not yet kept, kept as the screen closes. Not an
+    // address: see [_saveAddress].
+    unawaited(_saveTyped());
     _server.dispose();
     _key.dispose();
     super.dispose();
   }
 
-  /// An address or a key typed and not yet kept, kept as the app leaves
-  /// the front: an app swiped away or stopped there never closes the
-  /// screen. Not while it is only inactive, with the notification shade
-  /// pulled down, a system dialog open or another app in focus beside it:
-  /// a key half typed would be kept, unseen in the hidden field, and
-  /// refused.
+  /// A key typed and not yet kept, kept as the app leaves the front: an
+  /// app swiped away or stopped there never closes the screen. Not while
+  /// it is only inactive, with the notification shade pulled down, a
+  /// system dialog open or another app in focus beside it: a key half
+  /// typed would be kept, unseen in the hidden field, and refused. Not an
+  /// address: see [_saveAddress].
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state != AppLifecycleState.hidden &&
@@ -162,7 +166,7 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
         state != AppLifecycleState.detached) {
       return;
     }
-    unawaited(_keepTyped(ask: false).then((_) {
+    unawaited(_saveTyped().then((_) {
       if (mounted) setState(() {});
     }));
   }
@@ -170,22 +174,16 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
   /// Back with an address or a key typed and not yet kept: kept first,
   /// then the screen closed, so Settings reads what is wrong with sending
   /// with them kept. Kept only as the screen closed, they were kept after
-  /// Settings had read.
+  /// Settings had read. The address first: what is on the old connector is
+  /// cleared with the key kept, which a new key typed is not yet. The key
+  /// field read at once, as the screen may be gone by the time it is kept.
   Future<void> _keepThenLeave() async {
     if (_leaving) return;
     _leaving = true;
-    await _keepTyped(ask: true);
-    if (mounted) Navigator.of(context).pop();
-  }
-
-  /// The address typed, then the key typed, kept: what is on the old
-  /// connector is cleared with the key kept, which a new key typed is not
-  /// yet. Both fields read at once: they may be gone by the time the
-  /// address is kept. See [_saveAddress] for [ask].
-  Future<void> _keepTyped({required bool ask}) async {
     final key = _key.text;
-    await _saveAddress(ask: ask);
+    await _saveAddress();
     await _saveTyped(key);
+    if (mounted) Navigator.of(context).pop();
   }
 
   ({String line, DateTime? at, bool ok})? _readStatus() => _statusFrom(
@@ -270,10 +268,12 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
   }
 
   /// The address in the field kept (see [_addressOther]): on Done, on Send
-  /// now, on Back, and as the app leaves the front or the screen closes.
-  /// It took effect at each keystroke, and a pass while it was typed sent
-  /// the key and the mail to a host half typed. Never one that is not an
-  /// https address: false then, and said under the field.
+  /// now and on Back, where Ron can be asked. It took effect at each
+  /// keystroke, and a pass while it was typed sent the key and the mail to
+  /// a host half typed. Never as the app leaves the front or the screen
+  /// closes: Ron may be off copying the rest of it, and any https host
+  /// half typed would do. Lost, a typed address costs nothing. Never one
+  /// that is not an https address: false then, and said under the field.
   ///
   /// What was sent is cleared from the connector at the old address first,
   /// with the key kept, as Remove key clears first
@@ -281,26 +281,43 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
   /// connector is then the new one's, with nothing on it, so the next pass
   /// sends everything there ([DuetUploader.forgetConnector]). It used to
   /// stay on the old one for good. A clear that cannot be done is asked
-  /// about where [ask]: an app leaving the front, or a screen closed,
-  /// cannot ask, and the address stays as it was.
+  /// about.
   ///
-  /// True where the address in the field is the one kept, now. Never
-  /// throws.
-  Future<bool> _saveAddress({required bool ask}) {
+  /// One at a time, and then the field as it is now: it may have been put
+  /// right meanwhile. True where the address in the field is the one kept,
+  /// now. Never throws.
+  Future<bool> _saveAddress() async {
+    for (var going = _moving; going != null; going = _moving) {
+      await going;
+    }
+    if (!mounted) return false;
     final address = _addressOther;
     if (address == null) {
-      return Future.value(DuetSettings.addressOf(_server.text) != null);
+      final kept = DuetSettings.addressOf(_server.text) != null;
+      if (kept) _sayAddress(null);
+      return kept;
     }
-    return _moving ??=
-        _moveTo(address, ask: ask).whenComplete(() => _moving = null);
+    final move = _moveTo(address);
+    _moving = move;
+    try {
+      return await move;
+    } finally {
+      if (identical(_moving, move)) _moving = null;
+    }
   }
 
-  Future<bool> _moveTo(String address, {required bool ask}) async {
+  /// [problem] said under the address field, or nothing where null.
+  void _sayAddress(String? problem) {
+    if (!mounted || _addressProblem == problem) return;
+    setState(() => _addressProblem = problem);
+  }
+
+  Future<bool> _moveTo(String address) async {
     final old = _savedServer;
     try {
       final cleared = await _uploader.clearConnector();
       if (cleared.problem case final problem?) {
-        if (!ask || !mounted) return false;
+        if (!mounted) return false;
         final left = _named(await DuetUploader.accountsOnRecord(_uploader.ui));
         if (!mounted) return false;
         // Not spinning behind the question.
@@ -342,14 +359,20 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
       await _uploader.forgetConnector();
     } catch (e) {
       debugPrint('[myemail] duet: address not kept: ${e.runtimeType}');
+      _sayAddress(addressNotSaved);
       return false;
     }
+    _sayAddress(null);
     if (mounted) {
       unawaited(_readTrouble());
       setState(() => _status = _readStatus());
     }
     return true;
   }
+
+  static const addressNotSaved = 'The connector address could not be saved.';
+  static const addressNotHttps =
+      'Not saved: the address must start with https://';
 
   /// The accounts [ids] by name, for a sentence: "Personal and Projects".
   String _named(Set<String> ids) {
@@ -475,9 +498,23 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
             ui: ref.read(uiStateStoreProvider),
           );
     // The address typed first, while the key kept still clears the old
-    // connector: not sent where it is not one, or stays as it was.
+    // connector. Not kept: Ron was asked, and kept the old one; or it is
+    // said here, as the field may be out of sight.
     final key = _key.text;
-    if (!await _saveAddress(ask: true)) return;
+    if (!await _saveAddress()) {
+      if (!mounted) return;
+      final said = DuetSettings.addressOf(_server.text) == null
+          ? 'Not sent: the connector address must start with https://'
+          : _addressProblem == null
+              ? null
+              : 'Not sent: the connector address could not be saved.';
+      if (said != null) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(SnackBar(persist: false, content: Text(said)));
+      }
+      return;
+    }
     // A key typed that could not be kept: not sent with the old one.
     if (!await _saveTyped(key)) return;
     if (again) await uploader.forgetSent();
@@ -608,18 +645,18 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
                 // Kept later, never as it is typed: see [_saveAddress].
                 helperText: _addressOther == null
                     ? null
-                    : 'Saved when you tap Done or Send now, or leave this '
-                        'screen.',
+                    : 'Saved when you tap Done or Send now, or go back.',
                 helperMaxLines: 2,
-                errorText: DuetSettings.addressOf(_server.text) == null
-                    ? 'Not saved: the address must start with https://'
-                    : null,
+                errorText: _addressProblem ??
+                    (DuetSettings.addressOf(_server.text) == null
+                        ? addressNotHttps
+                        : null),
                 errorMaxLines: 2,
               ),
               onChanged: (_) => setState(() {}),
               onSubmitted: (_) {
                 if (_sending) return;
-                _busy('the address', () => _saveAddress(ask: true));
+                _busy('the address', _saveAddress);
               },
             ),
           ),
