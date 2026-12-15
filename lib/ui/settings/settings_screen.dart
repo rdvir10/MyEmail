@@ -222,7 +222,8 @@ class _DuetRowState extends ConsumerState<_DuetRow> {
 
   Future<void> _read() async {
     final ui = ref.read(uiStateStoreProvider);
-    final trouble = await DuetUploader.trouble(ui);
+    final trouble =
+        await DuetUploader.trouble(ui, ref.read(credentialStoreProvider));
     final onRecord = await DuetUploader.accountsOnRecord(ui);
     if (!mounted) return;
     setState(() {

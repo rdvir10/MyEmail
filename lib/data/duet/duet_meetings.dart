@@ -260,7 +260,10 @@ class DuetMeetings {
     if (key.isEmpty) return _notRun;
     // A key the connector refused, to an upload or to a take: not asked
     // with again until it is changed or Send now gets through with it.
-    if (!force && await DuetUploader.keyRefused(ui, key)) return _notRun;
+    if (!force &&
+        await DuetUploader.keyRefused(ui, key, server: settings.server)) {
+      return _notRun;
+    }
     // Still on this device, and its calendar one the app can write to:
     // the main calendar of an account signed in with Microsoft or Google
     // itself. Otherwise what Duet asked for waits, and expires.
@@ -299,7 +302,7 @@ class DuetMeetings {
       answered = taken.status;
       // Kept with the uploads' word on the key, which is the same.
       if (heard == 'key') {
-        await DuetUploader.noteRefused(ui, key, now);
+        await DuetUploader.noteRefused(ui, key, now, server: settings.server);
       } else if (heard == 'ok') {
         await DuetUploader.noteKeyTaken(ui);
       }

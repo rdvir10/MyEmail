@@ -130,7 +130,10 @@ class _DuetScreenState extends ConsumerState<DuetScreen> {
   }
 
   Future<void> _readTrouble() async {
-    final trouble = await DuetUploader.trouble(ref.read(uiStateStoreProvider));
+    final trouble = await DuetUploader.trouble(
+      ref.read(uiStateStoreProvider),
+      ref.read(credentialStoreProvider),
+    );
     if (mounted) setState(() => _trouble = trouble);
   }
 
@@ -140,11 +143,19 @@ class _DuetScreenState extends ConsumerState<DuetScreen> {
   /// used to with the last keystroke, before a clear still waiting could
   /// use it. Nor anything before the kept key has been read.
   Future<void> _saveTyped() async {
-    if (!_keyLoaded) return;
+    if (!_keyLoaded || !_typedOther) return;
     final typed = _key.text.trim();
-    if (typed.isEmpty || typed == _storedKey) return;
     _storedKey = typed;
     await _uploader.keepKey(typed);
+  }
+
+  /// Whether the field holds a key other than the one kept, as the
+  /// connector reads keys: the same key with other dashes or capitals is
+  /// not another, and would only send everything again for nothing.
+  bool get _typedOther {
+    final typed = DuetUploader.typedKey(_key.text);
+    return typed.isNotEmpty &&
+        typed != DuetUploader.typedKey(_storedKey ?? '');
   }
 
   /// Remove key: the clears waiting done first, while the key still works
@@ -326,7 +337,7 @@ class _DuetScreenState extends ConsumerState<DuetScreen> {
                     ? null
                     : typed.isEmpty && _storedKey != null
                         ? 'Your saved key stays until you tap Remove key.'
-                        : typed.isNotEmpty && typed != _storedKey
+                        : _typedOther
                             ? 'Saved when you tap Done or Send now, or '
                                 'leave this screen.'
                             : null,

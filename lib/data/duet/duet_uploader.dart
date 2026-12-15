@@ -159,7 +159,7 @@ class DuetUploader {
     // key clears what is waiting before it takes the key away
     // ([clearWaiting]).
     if (key.isEmpty) return (ran: false, sent: 0, line: '');
-    if (!force && await keyRefused(ui, key)) {
+    if (!force && await keyRefused(ui, key, server: settings.server)) {
       return (ran: false, sent: 0, line: '');
     }
     // What was sent and when, as the device has it. The worker sends too,
@@ -302,7 +302,7 @@ class DuetUploader {
     }
     final kept = await _keepSent(stamps, cleared, sentTo);
     await _keepPosted(posted, changed, kept);
-    await _keepHeard(heard, key, now);
+    await _keepHeard(heard, key, settings.server, now);
     // A pass that left every account alone says Up to date, which it is.
     final line = switch (sent) {
       _ when problems.isNotEmpty => problems.first,
@@ -347,7 +347,7 @@ class DuetUploader {
       final heard = _Heard();
       await _clear(
           client, settings, key, gone, stamps, cleared, problems, heard);
-      await _keepHeard(heard, key, now);
+      await _keepHeard(heard, key, settings.server, now);
       final kept = await _keepSent(stamps, cleared, const {});
       await _keepPosted(posted, const {}, kept);
       // Cleared, but kept on the record all the same: an upload of it that
@@ -379,10 +379,16 @@ class DuetUploader {
     await forgetPosted();
     // Another key than the one refused: tried at the next pass.
     final refused = await _readRecord(ui, UiStateKeys.duetRefusedKey);
-    if (refused != null && refused['key'] != await keyMark(key)) {
+    final server = (await _readSettings()).server;
+    if (refused != null && refused['key'] != await keyMark(key, server)) {
       await ui.writeString(UiStateKeys.duetRefusedKey, null);
     }
   }
+
+  /// [key] as the connector reads it: its letters and digits, in capitals.
+  /// Typed on the phone, so its dashes, spaces and case do not count.
+  static String typedKey(String key) =>
+      key.replaceAll(RegExp('[^A-Za-z0-9]'), '').toUpperCase();
 
   /// The upload key taken away: for Remove key, once [clearWaiting] is
   /// done, or Ron would have it go all the same. With no key nothing is
@@ -393,36 +399,60 @@ class DuetUploader {
     await ui.writeString(UiStateKeys.duetFailing, null);
   }
 
-  /// A short hash of [key], to know it by without keeping it: the first 16
-  /// hex digits of its SHA-256.
-  static Future<String> keyMark(String key) async {
-    final hash = await Sha256().hash(utf8.encode(key.trim()));
+  /// A short hash of [key] at the connector at [server], to know it by
+  /// without keeping it: the first 16 hex digits of the SHA-256 of the
+  /// address and the key as the connector reads it ([typedKey]). Another
+  /// address is another connector, which may take the key.
+  static Future<String> keyMark(String key, String server) async {
+    final address = server.trim().replaceAll(RegExp(r'/+$'), '');
+    final hash =
+        await Sha256().hash(utf8.encode('$address\n${typedKey(key)}'));
     return [
       for (final b in hash.bytes.take(8)) b.toRadixString(16).padLeft(2, '0'),
     ].join();
   }
 
-  /// Whether [key] is the one the connector last refused: a routine pass,
-  /// of uploads or of Duet's meetings, does not use it. Never throws.
-  static Future<bool> keyRefused(UiStateStore ui, String key) async {
+  /// The connector's address as Settings, Claude (Duet) has it now.
+  static Future<String> _serverNow(UiStateStore ui) async {
+    String? text;
+    try {
+      text = await ui.readFresh(UiStateKeys.duet);
+    } catch (_) {
+      text = ui.readString(UiStateKeys.duet);
+    }
+    return DuetSettings.fromJson(text).server;
+  }
+
+  /// Whether [key] is the one the connector at [server] (the address set
+  /// now, where not given) last refused: a routine pass, of uploads or of
+  /// Duet's meetings, does not use it. Never throws.
+  static Future<bool> keyRefused(
+    UiStateStore ui,
+    String key, {
+    String? server,
+  }) async {
     try {
       final refused = await _readRecord(ui, UiStateKeys.duetRefusedKey);
-      return refused != null && refused['key'] == await keyMark(key);
+      if (refused == null) return false;
+      return refused['key'] ==
+          await keyMark(key, server ?? await _serverNow(ui));
     } catch (e) {
       debugPrint('[myemail] duet: refused key not read: ${e.runtimeType}');
       return false;
     }
   }
 
-  /// [key] refused by the connector, as of [now]: kept by its hash
-  /// ([keyMark]), and since when, unless it is kept already. Never throws.
+  /// [key] refused by the connector at [server] (the address set now,
+  /// where not given), as of [now]: kept by its hash ([keyMark]), and since
+  /// when, unless it is kept already. Never throws.
   static Future<void> noteRefused(
     UiStateStore ui,
     String key,
-    DateTime now,
-  ) async {
+    DateTime now, {
+    String? server,
+  }) async {
     try {
-      final mark = await keyMark(key);
+      final mark = await keyMark(key, server ?? await _serverNow(ui));
       final refused = await _readRecord(ui, UiStateKeys.duetRefusedKey);
       if (refused != null && refused['key'] == mark) return;
       await ui.writeString(
@@ -447,12 +477,24 @@ class DuetUploader {
   }
 
   /// What is wrong with sending to the connector, as the device has it:
-  /// the key refused, or else the connector failing; null for nothing.
-  /// Never throws.
-  static Future<DuetTrouble?> trouble(UiStateStore ui) async {
+  /// the key kept in [secrets] refused by the connector at the address set
+  /// now, or else the connector failing; null for nothing. Never throws.
+  static Future<DuetTrouble?> trouble(
+    UiStateStore ui,
+    CredentialStore secrets,
+  ) async {
     try {
+      String? key;
+      try {
+        key = (await secrets.readSecret(keyName))?.trim();
+      } catch (e) {
+        debugPrint('[myemail] duet: key not read: ${e.runtimeType}');
+      }
       final refused = await _readRecord(ui, UiStateKeys.duetRefusedKey);
-      if (refused != null) {
+      if (refused != null &&
+          key != null &&
+          key.isNotEmpty &&
+          await keyRefused(ui, key)) {
         return DuetTrouble(
           refused: true,
           since: DateTime.tryParse('${refused['at']}') ?? DateTime.now(),
@@ -489,9 +531,14 @@ class DuetUploader {
   /// noted; a pass that failed otherwise counted, for the wait after it
   /// ([_waitAfterFailures]); one that got through with no failure clears
   /// both. A pass that asked nothing changes nothing.
-  Future<void> _keepHeard(_Heard heard, String key, DateTime now) async {
+  Future<void> _keepHeard(
+    _Heard heard,
+    String key,
+    String server,
+    DateTime now,
+  ) async {
     if (heard.refused) {
-      await noteRefused(ui, key, now);
+      await noteRefused(ui, key, now, server: server);
       return;
     }
     if (heard.failed) {

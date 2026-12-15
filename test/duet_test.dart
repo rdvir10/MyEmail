@@ -1471,8 +1471,9 @@ void main() {
       expect(kept, isNot(contains('KEY1')));
       final mark = (jsonDecode(kept) as Map)['key'] as String;
       expect(mark, matches(RegExp(r'^[0-9a-f]{16}$')));
-      expect(mark, await DuetUploader.keyMark(key));
-      expect((await DuetUploader.trouble(ui))?.refused, isTrue);
+      expect(mark,
+          await DuetUploader.keyMark(key, DuetSettings.defaultServer));
+      expect((await DuetUploader.trouble(ui, secrets))?.refused, isTrue);
 
       for (final after in [
         const Duration(minutes: 6),
@@ -1488,7 +1489,7 @@ void main() {
       expect((await uploader().run(force: true)).ran, isTrue);
       expect(requests, hasLength(2));
       expect(ui.readString(UiStateKeys.duetRefusedKey), isNull);
-      expect(await DuetUploader.trouble(ui), isNull);
+      expect(await DuetUploader.trouble(ui, secrets), isNull);
 
       // A 403 is the key refused too.
       status = 403;
@@ -1514,9 +1515,54 @@ void main() {
       // Remove key forgets what was wrong: with no key nothing is sent.
       status = 401;
       await uploader().run(force: true);
-      expect(await DuetUploader.trouble(ui), isNotNull);
+      expect(await DuetUploader.trouble(ui, secrets), isNotNull);
       await uploader().removeKey();
-      expect(await DuetUploader.trouble(ui), isNull);
+      expect(await DuetUploader.trouble(ui, secrets), isNull);
+    });
+
+    test('a refused key is known as the connector reads it, and only at its '
+        'address', () async {
+      // The connector reads only the key's letters and digits, in
+      // capitals; another address is another connector.
+      const server = DuetSettings.defaultServer;
+      final mark =
+          await DuetUploader.keyMark('abcd-efgh-jkmn-pqrs-tuvw-xyz2', server);
+      expect(
+          await DuetUploader.keyMark('ABCD EFGH JKMN PQRS TUVW XYZ2', '$server/'),
+          mark);
+      expect(
+          await DuetUploader.keyMark(
+              'abcd-efgh-jkmn-pqrs-tuvw-xyz2', 'https://other.example'),
+          isNot(mark));
+
+      await switchOn(
+          const DuetSettings(enabled: true, accounts: {'acct-personal'}));
+      status = 401;
+      await uploader().run();
+      // The same key put in again with no dashes, in small letters: still
+      // the key refused.
+      await uploader().keepKey('key1key2key3key4key5key6');
+      expect(await DuetUploader.keyRefused(ui, 'key1key2key3key4key5key6'),
+          isTrue);
+      expect((await DuetUploader.trouble(ui, secrets))?.refused, isTrue);
+
+      // The connector's address put right: sent to at the next pass, and
+      // nothing refused there.
+      await ui.writeString(
+        UiStateKeys.duet,
+        const DuetSettings(
+          enabled: true,
+          server: 'https://other.example',
+          accounts: {'acct-personal'},
+        ).toJson(),
+      );
+      expect(await DuetUploader.trouble(ui, secrets), isNull);
+      status = 200;
+      now = now.add(const Duration(minutes: 6));
+      final from = requests.length;
+      expect((await uploader().run()).ran, isTrue);
+      expect(requests.length, greaterThan(from));
+      expect(requests.last.url.host, 'other.example');
     });
 
     test('a connector failing: routine passes wait twice as long each time, '
@@ -1543,7 +1589,7 @@ void main() {
         expect(await pass(const Duration(minutes: 1)), isTrue,
             reason: 'after $failures failed');
       }
-      final trouble = (await DuetUploader.trouble(ui))!;
+      final trouble = (await DuetUploader.trouble(ui, secrets))!;
       expect((trouble.refused, trouble.since, trouble.status),
           (false, began, 503));
 
@@ -1556,8 +1602,8 @@ void main() {
         client: MockClient((_) async => throw Exception('no network')),
       );
       expect((await offline.run(force: true)).ran, isTrue);
-      expect((await DuetUploader.trouble(ui))?.status, isNull);
-      expect((await DuetUploader.trouble(ui))?.since, began);
+      expect((await DuetUploader.trouble(ui, secrets))?.status, isNull);
+      expect((await DuetUploader.trouble(ui, secrets))?.since, began);
 
       // A request it would not take: said, waited after the same, and no
       // refused key.
@@ -1571,7 +1617,7 @@ void main() {
       // Through: the usual five minutes again.
       status = 200;
       expect(await pass(const Duration(minutes: 1)), isTrue);
-      expect(await DuetUploader.trouble(ui), isNull);
+      expect(await DuetUploader.trouble(ui, secrets), isNull);
       expect(await pass(const Duration(minutes: 5, seconds: 1)), isTrue);
     });
 
@@ -2169,6 +2215,43 @@ void main() {
           DateTime(2026, 12, 14, 9, 5));
       await ui.writeString(UiStateKeys.duetSent, '{}');
       expect(await row(const DuetSettings()), 'Off');
+    });
+
+    testWidgets('the kept key typed again with other dashes or capitals is '
+        'not a new key', (tester) async {
+      tester.view.physicalSize = const Size(1000, 1600);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final ui = MemoryUiStateStore();
+      await ui.writeString(UiStateKeys.duetPosted, '{}');
+      final secrets = MemoryCredentialStore();
+      await secrets.writeSecret(
+          DuetUploader.keyName, 'abcd-efgh-jkmn-pqrs-tuvw-xyz2');
+      final c = ProviderContainer(overrides: [
+        uiStateStoreProvider.overrideWithValue(ui),
+        credentialStoreProvider.overrideWithValue(secrets),
+        mailEngineProvider.overrideWithValue(SampleMailEngine()),
+      ]);
+      addTearDown(c.dispose);
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: c,
+        child: const MaterialApp(home: DuetScreen()),
+      ));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+          find.byKey(const ValueKey('duet-key')), 'ABCD EFGH JKMN PQRS TUVW XYZ2');
+      await tester.pump();
+      expect(find.textContaining('Saved when you tap Done'), findsNothing);
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
+      expect(ui.readString(UiStateKeys.duetPosted), '{}',
+          reason: 'what the connector holds not forgotten for nothing');
+      expect(
+          await tester.runAsync<String?>(
+              () => secrets.readSecret(DuetUploader.keyName)),
+          'abcd-efgh-jkmn-pqrs-tuvw-xyz2');
     });
 
     testWidgets('with nothing waiting, Remove key just removes it (#8)',
