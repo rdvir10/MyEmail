@@ -1,6 +1,11 @@
 import 'dart:async';
+import 'dart:io' show SocketException;
 
 import 'package:enough_mail/enough_mail.dart' as em;
+// ignore: implementation_imports
+import 'package:enough_mail/src/private/smtp/smtp_command.dart';
+// ignore: implementation_imports
+import 'package:enough_mail/src/private/util/client_base.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -18,9 +23,15 @@ import 'package:myemail/domain/folder_role.dart';
 import 'package:myemail/domain/mail_credentials.dart';
 import 'package:myemail/domain/mail_folder.dart';
 import 'package:myemail/domain/mail_message.dart';
+import 'package:myemail/domain/message_move.dart';
+import 'package:myemail/domain/quick_step.dart';
+import 'package:myemail/state/compose_providers.dart' show sendWith;
+import 'package:myemail/state/held_sends.dart';
+import 'package:myemail/state/message_providers.dart';
 import 'package:myemail/state/providers.dart';
 import 'package:myemail/ui/common/problem_view.dart';
 import 'package:myemail/ui/compose/compose_screen.dart';
+import 'package:myemail/ui/quick_steps/apply_quick_step.dart';
 
 import 'fakes/fake_imap_transport.dart';
 import 'fakes/fake_webview.dart';
@@ -234,6 +245,181 @@ void main() {
     });
   });
 
+  testWidgets(
+      'Reply, then delete deletes the original once the reply has been '
+      'followed up, not from under its mark', (tester) async {
+    // The window closes as soon as the server has the reply, and the
+    // original is marked answered after. Deleted meanwhile, it went to
+    // Trash without the arrow.
+    final engine = _Gated()..afterAccepted = Completer();
+    const inbox = 'acct-personal:INBOX';
+    const step = QuickStep(
+      id: 'answer',
+      name: 'Answer',
+      actions: [QuickStepAction(QuickStepActionType.replyDelete)],
+    );
+    tester.view.physicalSize = const Size(900, 1200);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          mailEngineProvider.overrideWithValue(engine),
+          uiStateStoreProvider.overrideWithValue(sendAtOnce()),
+        ],
+        child: MaterialApp(
+          home: Consumer(
+            builder: (context, ref, _) {
+              final messages = ref.watch(messagesProvider(inbox)).value;
+              return Scaffold(
+                body: Center(
+                  child: ElevatedButton(
+                    onPressed: messages == null
+                        ? null
+                        : () => applyQuickStep(
+                              context,
+                              ref,
+                              step: step,
+                              message: messages.first,
+                              listId: inbox,
+                            ),
+                    child: const Text('run'),
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('run'));
+    await tester.pumpAndSettle();
+    expect(find.byType(ComposeScreen), findsOneWidget);
+
+    await send(tester);
+    expect(engine.sent.single.kind, ComposeKind.reply);
+    expect(find.byType(ComposeScreen), findsNothing);
+    expect(engine.deleted, isEmpty, reason: 'its mark still on its way');
+
+    engine.afterAccepted!.complete();
+    await tester.pumpAndSettle();
+    expect(engine.deleted, [engine.sent.single.originalMessageId]);
+  });
+
+  group('the log', () {
+    /// What [body] says in the log. Put back before the test ends, as a
+    /// widget test checks.
+    Future<List<String>> logOf(Future<void> Function() body) async {
+      final logged = <String>[];
+      final wasPrinting = debugPrint;
+      debugPrint = (String? message, {int? wrapWidth}) =>
+          logged.add('$message');
+      try {
+        await body();
+      } finally {
+        debugPrint = wasPrinting;
+      }
+      return logged;
+    }
+
+    const refusal = SendFailed('dana@example.com is not a mailbox here.');
+
+    testWidgets('a held message that did not go is said by its type only',
+        (tester) async {
+      final engine = _Gated()..failure = refusal;
+      final container = ProviderContainer(
+        overrides: [mailEngineProvider.overrideWithValue(engine)],
+      );
+      addTearDown(container.dispose);
+      final logged = await logOf(() async {
+        container
+            .read(heldSendsProvider.notifier)
+            .hold(draft, const Duration(seconds: 10));
+        container.read(heldSendsProvider.notifier).flush();
+        await tester.pump();
+      });
+
+      expect(logged, contains('[myemail] a held message did not go: '
+          'SendFailed'));
+      expect(logged.join('\n'), isNot(contains('dana@')));
+    });
+
+    testWidgets('a folder refresh after a send that failed, the same',
+        (tester) async {
+      final engine = _Gated();
+      final container = ProviderContainer(overrides: [
+        mailEngineProvider.overrideWithValue(engine),
+      ]);
+      addTearDown(container.dispose);
+      await tester.runAsync(() => container.read(foldersProvider.future));
+      engine.foldersFail = true;
+
+      final logged = await logOf(() async {
+        await tester.runAsync(() => sendWith(
+              read: container.read,
+              invalidate: container.invalidate,
+              alive: () => true,
+              draft: draft,
+            ));
+      });
+
+      expect(logged, contains('[myemail] folder refresh after a send '
+          'failed: StateError'));
+      expect(logged.join('\n'), isNot(contains('dana@')));
+    });
+  });
+
+  group('SMTP', () {
+    final message = buildMimeMessage(
+      draft: draft,
+      account: const Account(
+        id: 'a',
+        displayName: 'Ron',
+        emailAddress: 'ron@example.com',
+        provider: MailProvider.gmail,
+        authMethod: AuthMethod.appPassword,
+        colorValue: 0xFF0F6CBD,
+      ),
+    );
+
+    SmtpSender through(_Client client) => SmtpSender(
+          host: 'smtp.example',
+          user: 'ron@example.com',
+          credentials: const PasswordCredentials('app-password'),
+          newClient: () => client,
+        );
+
+    testWidgets(
+        'a goodbye that never comes, once the server has the message, '
+        'neither holds the send back nor leaves the connection open',
+        (tester) async {
+      // Awaited, it held "Message sent" back by up to five seconds.
+      final client = _Client(() => Completer<em.SmtpResponse>().future);
+      var sent = false;
+      unawaited(through(client).send(message).then((_) => sent = true));
+      await tester.pump();
+
+      expect(client.commands, contains('MAIL FROM:<ron@example.com>'));
+      expect(sent, isTrue);
+      expect(client.disconnected, isFalse, reason: 'saying goodbye');
+
+      await tester.pump(const Duration(seconds: 6));
+      expect(client.disconnected, isTrue);
+    });
+
+    testWidgets('nor does one that fails', (tester) async {
+      final client = _Client(() async => throw const SocketException('gone'));
+      var sent = false;
+      unawaited(through(client).send(message).then((_) => sent = true));
+      await tester.pump();
+
+      expect(sent, isTrue);
+      expect(client.disconnected, isTrue);
+    });
+  });
+
   group('the engine', () {
     late FakeImapTransport server;
     late List<String> smtp;
@@ -405,6 +591,8 @@ class _Gated extends SampleMailEngine {
   final sent = <Draft>[];
   bool followUpsDone = false;
   int folderLoads = 0;
+  bool foldersFail = false;
+  final deleted = <String>[];
 
   @override
   Future<void> sendDraft(
@@ -422,7 +610,67 @@ class _Gated extends SampleMailEngine {
   @override
   Future<List<MailFolder>> loadFolders(String accountId) {
     folderLoads++;
+    if (foldersFail) throw StateError('dana@example.com was not found.');
     return super.loadFolders(accountId);
+  }
+
+  @override
+  Future<List<MessageMove>> deleteMessages(List<String> messageIds) {
+    deleted.addAll(messageIds);
+    return super.deleteMessages(messageIds);
+  }
+}
+
+/// An SMTP client with a server of the test's own making: everything
+/// accepted, and the goodbye answered as [goodbye] says.
+class _Client extends em.SmtpClient {
+  _Client(this.goodbye) : super('test');
+
+  final Future<em.SmtpResponse> Function() goodbye;
+  final commands = <String>[];
+  bool _connected = false;
+  bool disconnected = false;
+
+  @override
+  Future<ConnectionInfo> connectToServer(
+    String host,
+    int port, {
+    bool isSecure = true,
+    Duration timeout = const Duration(seconds: 20),
+  }) async {
+    _connected = true;
+    serverInfo = em.SmtpServerInfo(host, port, isSecure: isSecure)
+      ..authMechanisms.add(em.AuthMechanism.plain);
+    return ConnectionInfo(host, port, isSecure: isSecure);
+  }
+
+  @override
+  bool get isConnected => _connected;
+
+  @override
+  Future<em.SmtpResponse> ehlo() async => em.SmtpResponse(['250 OK']);
+
+  @override
+  Future<em.SmtpResponse> authenticate(
+    String name,
+    String password, [
+    em.AuthMechanism authMechanism = em.AuthMechanism.plain,
+  ]) async =>
+      em.SmtpResponse(['235 2.7.0 Accepted']);
+
+  @override
+  Future<em.SmtpResponse> sendCommand(SmtpCommand command) async {
+    commands.add(command.command);
+    return em.SmtpResponse(['250 2.0.0 OK queued']);
+  }
+
+  @override
+  Future<em.SmtpResponse> quit() => goodbye();
+
+  @override
+  Future<void> disconnect() async {
+    _connected = false;
+    disconnected = true;
   }
 }
 

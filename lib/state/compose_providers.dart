@@ -569,7 +569,9 @@ Future<void> _afterSending({
     try {
       await read(foldersProvider.notifier).refreshAccount(draft.accountId);
     } catch (e) {
-      debugPrint('[myemail] folder refresh after a send failed: $e');
+      // Its type only: what a server says can carry an address.
+      debugPrint('[myemail] folder refresh after a send failed: '
+          '${e.runtimeType}');
     }
     folders.stop();
   }

@@ -155,7 +155,13 @@ QuickStepHooks quickStepHooks(BuildContext context, WidgetRef ref) =>
       ),
       compose: (kind, original, to) async {
         if (!context.mounted) return;
+        final work = ref.read(workInFlightProvider);
         await openCompose(context, ref, kind: kind, original: original, to: to);
+        // The window closes as soon as the server has the message, and
+        // what it answered is marked after. Reply, then delete deleted the
+        // original meanwhile, from under its mark: in Trash without the
+        // arrow. So the step goes on once the send has been followed up.
+        await work.sendsDone();
       },
       meeting: (message) async {
         final body =

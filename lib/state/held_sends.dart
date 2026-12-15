@@ -141,7 +141,8 @@ class HeldSends extends Notifier<List<HeldSend>> {
       // for one, a message that had gone would be opened to be sent again.
       await send(held.draft, onAccepted: onSent);
     } catch (e) {
-      debugPrint('[myemail] a held message did not go: $e');
+      // Its type only: what a server says can carry an address.
+      debugPrint('[myemail] a held message did not go: ${e.runtimeType}');
       held._failure = e;
       if (ref.mounted) state = [...state, held];
       onFailed?.call(e);

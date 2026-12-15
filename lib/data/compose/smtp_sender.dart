@@ -449,6 +449,7 @@ class SmtpSender {
     this.useStartTls = false,
     this.isLogEnabled = false,
     this.stepLimit = defaultStepLimit,
+    this.newClient,
   });
 
   /// Everything one provider needs to submit mail.
@@ -460,7 +461,8 @@ class SmtpSender {
     this.stepLimit = defaultStepLimit,
   })  : host = smtpHostFor(provider),
         port = portFor(provider),
-        useStartTls = usesStartTlsFor(provider);
+        useStartTls = usesStartTlsFor(provider),
+        newClient = null;
 
   final String host;
   final String user;
@@ -481,6 +483,10 @@ class SmtpSender {
   /// See [defaultStepLimit]; settable so a test does not have to wait a
   /// minute to see it run out.
   final Duration stepLimit;
+
+  /// The client the message goes through, supplied by a test with a
+  /// server of its own making. Null in the app.
+  final em.SmtpClient Function()? newClient;
 
   static String smtpHostFor(MailProvider provider) => switch (provider) {
         MailProvider.gmail => 'smtp.gmail.com',
@@ -509,7 +515,8 @@ class SmtpSender {
   static const transferLimit = Duration(minutes: 10);
 
   Future<void> send(em.MimeMessage message) async {
-    final client = em.SmtpClient('myemail', isLogEnabled: isLogEnabled);
+    final client = newClient?.call() ??
+        em.SmtpClient('myemail', isLogEnabled: isLogEnabled);
     var accepted = false;
     try {
       try {
