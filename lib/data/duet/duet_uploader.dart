@@ -314,6 +314,16 @@ class DuetUploader {
           'messages': messages,
           'keep': ?keep,
         });
+        // The address changed while it went, the old connector cleared
+        // just before: what it left there is not on the new one, whose
+        // record this is now. Counted, it was never sent there. Nothing
+        // of it counts, nor what the old one said, and the next pass sends
+        // it all to the new one.
+        if ((await _readSettings()).server != settings.server) {
+          changed[account.id] = (digest: '', at: now);
+          await _noteAnswered(account.id, mine, answered: answer.answered);
+          continue;
+        }
         heard.add(answer);
         if (answer.problem != null || answer.gaveWay) {
           if (answer.problem case final problem?) problems.add(problem);

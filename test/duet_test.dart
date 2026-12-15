@@ -146,6 +146,25 @@ class _Counting extends MemoryUiStateStore {
   }
 }
 
+/// The device's store, where something else happens just after [key] is
+/// read fresh for the [nth] time, its answer already given: as another
+/// part of the app writes between a pass's read and what it does next.
+class _Between extends MemoryUiStateStore {
+  _Between(this.key, this.nth, this.meanwhile);
+
+  final String key;
+  final int nth;
+  final Future<void> Function() meanwhile;
+  var _reads = 0;
+
+  @override
+  Future<String?> readFresh(String key) async {
+    final value = await super.readFresh(key);
+    if (key == this.key && ++_reads == nth) await meanwhile();
+    return value;
+  }
+}
+
 /// MyEmail's half of the connector for Claude (#2): what it sends to the
 /// connector, and Settings, Claude (Duet).
 void main() {
@@ -1832,6 +1851,45 @@ void main() {
       expect((await recordIn(ui))['acct-personal'], isEmpty,
           reason: 'nothing counted sent: the next pass sends it all to the '
               'new one');
+    });
+
+    test('a pass that read the old address just before it changed counts '
+        'nothing it left on the old connector (#20)', () async {
+      // The Duet screen clears the old connector, then keeps the new
+      // address and empties the record: a pass that read the address in
+      // between sent to the old one, and counted those ids on the new
+      // one's record, so they never went to the new one.
+      late final _Between store;
+      store = _Between(UiStateKeys.duet, 2, () async {
+        await store.writeString(
+          UiStateKeys.duet,
+          const DuetSettings(
+            enabled: true,
+            server: 'https://new.example',
+            accounts: {'acct-personal'},
+          ).toJson(),
+        );
+        await uploader(store).forgetConnector();
+      });
+      await store.writeString(
+        UiStateKeys.duet,
+        const DuetSettings(
+          enabled: true,
+          server: 'https://old.example',
+          accounts: {'acct-personal'},
+        ).toJson(),
+      );
+      await secrets.writeSecret(
+          DuetUploader.keyName, 'KEY1-KEY2-KEY3-KEY4-KEY5-KEY6');
+      await uploader(store).run();
+      expect([for (final r in requests) r.url.host], ['old.example']);
+      expect((await recordIn(store))['acct-personal'] ?? const [], isEmpty,
+          reason: 'nothing counted sent at the new address');
+
+      await uploader(store).run(force: true);
+      expect(requests.last.url.host, 'new.example');
+      expect((body(1)['messages'] as List), hasLength(DuetUploader.perPass),
+          reason: 'the newest all go to the new one');
     });
 
     test("what goes wrong is logged by its kind alone, never its text or a "
