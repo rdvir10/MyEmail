@@ -2870,18 +2870,19 @@ void main() {
     });
 
     testWidgets('the keyboard is told not to learn or offer the key, shown or '
-        'hidden, nor the address (#22)', (tester) async {
+        'hidden, nor to learn the address, which keeps its layout (#22)',
+        (tester) async {
       await duetOn(tester, status: () => 200);
       /// What the keyboard was last told of the field it types in.
       Map<String, dynamic> told() => tester.testTextInput.setClientArgs!;
-      void learnsNothing(String field) {
+      void learnsNothing(String field, {bool suggests = false}) {
         expect(
           (
             told()['enableIMEPersonalizedLearning'],
             told()['autocorrect'],
             told()['enableSuggestions'],
           ),
-          (false, false, false),
+          (false, false, suggests),
           reason: field,
         );
       }
@@ -2902,7 +2903,9 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('duet-server')));
       await tester.pump();
       expect(told()['inputType'], containsPair('name', 'TextInputType.url'));
-      learnsNothing('the address');
+      // Suggestions left on: off, Flutter's Android side asks for a
+      // visible password's keyboard, not the one for addresses.
+      learnsNothing('the address', suggests: true);
     });
 
     /// The connector's address as the background reads it.

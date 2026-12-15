@@ -596,10 +596,11 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
               key: const ValueKey('duet-server'),
               controller: _server,
               keyboardType: TextInputType.url,
-              // Nothing for the keyboard to learn or offer: an address
-              // typed once, and nobody else's.
+              // Nothing for the keyboard to learn or correct: an address
+              // typed once, and nobody else's. Suggestions stay on: off,
+              // Android's keyboard takes it for a visible password, and
+              // gives up the layout for addresses.
               autocorrect: false,
-              enableSuggestions: false,
               enableIMEPersonalizedLearning: false,
               textInputAction: TextInputAction.done,
               decoration: InputDecoration(
