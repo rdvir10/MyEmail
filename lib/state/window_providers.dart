@@ -50,8 +50,9 @@ class InAWindow extends Notifier<bool> {
 final inAWindowProvider = NotifierProvider<InAWindow, bool>(InAWindow.new);
 
 /// What this copy of the app has asked of a server and not yet heard back
-/// about: a delete, a move, a mark. MessageActions notes each one here, and
-/// each bar it raises to say one was not done.
+/// about: a delete, a move, a mark, what follows a message sent once the
+/// server has it. MessageActions notes each one here, and each bar it
+/// raises to say one was not done; compose notes a send.
 ///
 /// For a window of its own, which is a whole copy of the app that ends
 /// with the window: it waits for these before it ends (see WindowHost), or

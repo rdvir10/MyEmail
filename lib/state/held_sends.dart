@@ -54,22 +54,39 @@ class HeldSends extends Notifier<List<HeldSend>> {
     return const [];
   }
 
-  /// Hold [draft] for [hold], then send it. [onSent] and [onFailed] say
-  /// how it went, to the screen it was sent from; neither is called for
-  /// one taken back.
+  /// Hold [draft] for [hold], then send it. [onGoing], [onSent] and
+  /// [onFailed] say how it went, to the screen it was sent from: the hold
+  /// over and the message on its way, then the server has it (before what
+  /// follows the send is done, see [sendWith]), or it did not go. None is
+  /// called for one taken back.
   HeldSend hold(
     Draft draft,
     Duration hold, {
+    void Function()? onGoing,
     void Function()? onSent,
     void Function(Object error)? onFailed,
   }) {
     _lifecycle ??= AppLifecycleListener(onPause: flush);
     final held = HeldSend._(draft, this);
-    held._timer = Timer(hold, () => _send(held, onSent, onFailed));
-    _sendNow[held] = () => _send(held, onSent, onFailed);
+    void go() => _send(held, onGoing, onSent, onFailed);
+    held._timer = Timer(hold, go);
+    _sendNow[held] = go;
     state = [...state, held];
     return held;
   }
+
+  /// Send [draft] now, not held, through the app's ref rather than the
+  /// window's: the window closes as soon as the server has the message
+  /// ([onAccepted]), and what follows the send (the folders read again,
+  /// the lists that show what it answered) is done after it has gone.
+  /// Throws as [sendWith] does when it does not go.
+  Future<void> send(Draft draft, {void Function()? onAccepted}) => sendWith(
+        read: ref.read,
+        invalidate: ref.invalidate,
+        alive: () => ref.mounted,
+        draft: draft,
+        onAccepted: onAccepted,
+      );
 
   /// What sends each held message now, for [flush].
   final _sendNow = <HeldSend, void Function()>{};
@@ -101,6 +118,7 @@ class HeldSends extends Notifier<List<HeldSend>> {
 
   Future<void> _send(
     HeldSend held,
+    void Function()? onGoing,
     void Function()? onSent,
     void Function(Object error)? onFailed,
   ) async {
@@ -109,23 +127,25 @@ class HeldSends extends Notifier<List<HeldSend>> {
     held._timer?.cancel();
     _sendNow.remove(held);
     _forget(held);
+    // On its way, past taking back: said, so the bar does not go blank
+    // until the server has it. Nothing said stops it going.
     try {
-      await sendWith(
-        read: ref.read,
-        invalidate: ref.invalidate,
-        alive: () => ref.mounted,
-        draft: held.draft,
-      );
+      onGoing?.call();
+    } catch (e) {
+      debugPrint('[myemail] a held message going: ${e.runtimeType}');
+    }
+    try {
+      // Told as soon as the server has it, not once the folders have been
+      // read again after it. sendWith tells it outside anything that can
+      // fail the send: a bar that cannot be shown is no failed send. Taken
+      // for one, a message that had gone would be opened to be sent again.
+      await send(held.draft, onAccepted: onSent);
     } catch (e) {
       debugPrint('[myemail] a held message did not go: $e');
       held._failure = e;
       if (ref.mounted) state = [...state, held];
       onFailed?.call(e);
-      return;
     }
-    // Not in the try: a bar that cannot be shown is no failed send. Taken
-    // for one, a message that had gone would be opened to be sent again.
-    onSent?.call();
   }
 }
 

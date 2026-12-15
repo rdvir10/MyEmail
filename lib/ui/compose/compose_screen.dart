@@ -847,7 +847,22 @@ class _ComposeScreenState extends ConsumerState<ComposeScreen>
       _problem = null;
     });
     try {
-      await sendDraft(ref, await _currentDraft());
+      final draft = await _currentDraft();
+      final accepted = Completer<void>();
+      // Through the app's ref, not this window's: the window goes as soon
+      // as the server has the message, and what follows the send (the
+      // copy in Drafts, the marks, the folders read again) is done after,
+      // where it held "Message sent" back for seconds.
+      final sending = ref
+          .read(heldSendsProvider.notifier)
+          .send(draft, onAccepted: accepted.complete);
+      // A window of its own ends this copy of the app as it closes, and
+      // with it whatever is still going: it waits for this first, as it
+      // waited for the whole send when the screen stayed for it.
+      ref.read(workInFlightProvider).add(sending);
+      // The send's own failure is thrown from here, as ever; once it is
+      // accepted, nothing after it is.
+      await Future.any([accepted.future, sending]);
       if (!mounted) return;
       _dropBackgroundCopy();
       Navigator.of(context).pop(true);
@@ -967,10 +982,12 @@ class _ComposeScreenState extends ConsumerState<ComposeScreen>
   }
 
   /// Undo Send: the window closes at once and the message waits [hold],
-  /// with Undo on the bar, before it goes (see [HeldSends]). Undo opens it
-  /// again as it was. A send that fails opens it again by itself, with the
-  /// problem, as a send that fails with the window open leaves it. Said
-  /// only on a bar with Open, the message went when the bar did.
+  /// with Undo on the bar, before it goes (see [HeldSends]); then the bar
+  /// says it is sending, with no Undo, until the server has it, and then
+  /// "Message sent". Undo opens it again as it was. A send that fails opens
+  /// it again by itself, with the problem, as a send that fails with the
+  /// window open leaves it. Said only on a bar with Open, the message went
+  /// when the bar did.
   ///
   /// The background copy stays in Drafts until the message has gone, as it
   /// does when Send does not hold it: should the send fail and the app then
@@ -1011,11 +1028,21 @@ class _ComposeScreenState extends ConsumerState<ComposeScreen>
             ),
           ),
         );
-    var sendingShown = false;
+    final bars = _HeldBars(messenger);
     late final HeldSend held;
     held = ref.read(heldSendsProvider.notifier).hold(
       draft,
       hold,
+      onGoing: () {
+        // Past taking back, and not yet taken by the server: said, with no
+        // Undo, until it is. The bar with Undo went with the hold, and
+        // nothing was said until "Message sent", seconds later.
+        bars.show((up) => SnackBar(
+              persist: true,
+              onVisible: up,
+              content: const Text('Sending…'),
+            ));
+      },
       onSent: () {
         // Gone, so the copy against the app being ended has done its job,
         // as it has when Send does not hold the message.
@@ -1024,17 +1051,16 @@ class _ComposeScreenState extends ConsumerState<ComposeScreen>
             await engine.discardDraft(savedAs).catchError((_) {});
           }
         }));
-        if (!messenger.mounted) return;
-        messenger
-          ..hideCurrentSnackBar()
-          ..showSnackBar(const SnackBar(
-            duration: kBottomMessage,
-            content: Text('Message sent'),
-          ));
+        bars.show((up) => SnackBar(
+              duration: kBottomMessage,
+              onVisible: up,
+              content: const Text('Message sent'),
+            ));
       },
       onFailed: (e) {
-        // Its Undo would say it was too late, of a message opening again.
-        if (sendingShown && messenger.mounted) messenger.hideCurrentSnackBar();
+        // Its Undo would say it was too late, of a message opening again,
+        // and "Sending…" is no longer so.
+        bars.end();
         _onceInFront(() {
           if (navigator.mounted) {
             reopen(navigator, failure: e);
@@ -1044,46 +1070,44 @@ class _ComposeScreenState extends ConsumerState<ComposeScreen>
           // The navigator it was written in has gone. It stays in
           // HeldSends, and a bar that does not time out offers it, to
           // open over the app.
-          if (!messenger.mounted) return;
-          messenger
-            ..hideCurrentSnackBar()
-            ..showSnackBar(SnackBar(
-              persist: true,
-              content: Text(_notSent(e)),
-              action: SnackBarAction(
-                label: 'Open',
-                onPressed: () {
-                  if (!root.mounted) return;
-                  reopen(root, failure: e);
-                  held.opened();
-                },
-              ),
-            ));
+          bars.show((up) => SnackBar(
+                persist: true,
+                onVisible: up,
+                content: Text(_notSent(e)),
+                action: SnackBarAction(
+                  label: 'Open',
+                  onPressed: () {
+                    if (!root.mounted) return;
+                    reopen(root, failure: e);
+                    held.opened();
+                  },
+                ),
+              ));
         });
       },
     );
     navigator.pop(true);
     messenger.hideCurrentSnackBar();
-    final sending = messenger.showSnackBar(SnackBar(
-      duration: hold,
-      persist: false,
-      content: const Text('Sending…'),
-      action: SnackBarAction(
-        label: 'Undo',
-        onPressed: () {
-          if (held.undo()) {
-            reopen(navigator);
-          } else if (held.failure == null) {
-            messenger.showSnackBar(const SnackBar(
-              duration: kBottomMessage,
-              content: Text('Too late: it has gone.'),
-            ));
-          }
-        },
-      ),
-    ));
-    sendingShown = true;
-    unawaited(sending.closed.then((_) => sendingShown = false));
+    bars.show((up) => SnackBar(
+          duration: hold,
+          persist: false,
+          onVisible: up,
+          content: const Text('Sending…'),
+          action: SnackBarAction(
+            label: 'Undo',
+            onPressed: () {
+              if (held.undo()) {
+                reopen(navigator);
+              } else if (held.failure == null) {
+                bars.show((up) => SnackBar(
+                      duration: kBottomMessage,
+                      onVisible: up,
+                      content: const Text('Too late: it has gone.'),
+                    ));
+              }
+            },
+          ),
+        ));
   }
 
   /// Backing out of a half-written message: keep writing, save it, or throw
@@ -1561,6 +1585,56 @@ void _onceInFront(void Function() then) {
     back.dispose();
     then();
   });
+}
+
+/// The bars one held message raises as it goes: "Sending…" with Undo while
+/// it waits, "Sending…" alone once it is on its way, then "Message sent",
+/// or what went wrong. Each puts out the one before it, and only that one:
+/// a bar raised by anything else meanwhile is left to finish, and the next
+/// of these waits behind it. One put out before it was up puts itself out
+/// as it comes up, so a bar that does not time out ("Sending…" on its way)
+/// is never left standing, with what followed it queued behind it.
+class _HeldBars {
+  _HeldBars(this._messenger);
+
+  final ScaffoldMessengerState _messenger;
+  _HeldBar? _last;
+
+  /// Show [bar] in place of the last, built with what tells it it is up.
+  void show(SnackBar Function(VoidCallback up) bar) {
+    if (!_messenger.mounted) return;
+    end();
+    final shown = _HeldBar();
+    _last = shown;
+    final controller =
+        _messenger.showSnackBar(bar(() => shown.up(_messenger)));
+    unawaited(controller.closed.then((_) => shown.closed = true));
+  }
+
+  /// Put out the last bar: now if it is up, or as soon as it is.
+  void end() {
+    final last = _last;
+    if (last == null || last.closed || last.over) return;
+    last.over = true;
+    if (last.isUp && _messenger.mounted) _messenger.hideCurrentSnackBar();
+  }
+}
+
+class _HeldBar {
+  /// On screen, so the one [ScaffoldMessengerState.hideCurrentSnackBar]
+  /// puts out.
+  bool isUp = false;
+
+  /// No longer true, so put out as it comes up.
+  bool over = false;
+
+  bool closed = false;
+
+  void up(ScaffoldMessengerState messenger) {
+    if (isUp || closed) return;
+    isUp = true;
+    if (over && messenger.mounted) messenger.hideCurrentSnackBar();
+  }
 }
 
 /// What a bar says of a held send that failed. One that may have gone says

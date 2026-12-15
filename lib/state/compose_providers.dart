@@ -488,29 +488,94 @@ Future<void> sendDraft(WidgetRef ref, Draft draft) => sendWith(
       draft: draft,
     );
 
-/// [sendDraft] through whichever ref there is: a screen's, or for a message
-/// held by Undo Send, the app's, its window having closed. [alive] says
-/// whether that ref still reaches anything, for the refresh after.
+/// [sendDraft] through whichever ref there is: a screen's, or the app's
+/// (see HeldSends), for a message sent from a window that closes before
+/// what follows the send is done. [alive] says whether that ref still
+/// reaches anything, for the refresh after.
+///
+/// [onAccepted] is told once, as soon as the server has the message, and
+/// always before the returned future completes: everything after it (the
+/// engine's tidying up, the folders read again) still runs to the end, and
+/// nothing in it fails the send. A send that fails throws as it always did,
+/// and [onAccepted] is never told.
 Future<void> sendWith({
   required T Function<T>(ProviderListenable<T> provider) read,
   required void Function(ProviderOrFamily provider) invalidate,
   required bool Function() alive,
   required Draft draft,
+  void Function()? onAccepted,
 }) async {
-  await read(mailEngineProvider).sendDraft(draft);
+  final clock = Stopwatch()..start();
+  var accepted = false;
+  int? acceptedAt;
+  void accept() {
+    if (accepted) return;
+    accepted = true;
+    acceptedAt = clock.elapsedMilliseconds;
+    // What is told cannot make the send fail: a bar that cannot be shown
+    // is no failed send. Taken for one, a message that had gone would be
+    // opened to be sent again.
+    try {
+      onAccepted?.call();
+    } catch (e) {
+      debugPrint('[myemail] after a send was accepted: ${e.runtimeType}');
+    }
+  }
+
+  try {
+    await read(mailEngineProvider).sendDraft(draft, onAccepted: accept);
+  } catch (e) {
+    // Before the server had it: the send failed, as ever.
+    if (!accepted) rethrow;
+    // After: tidying up, which is not the send's.
+    debugPrint('[myemail] after a send: ${e.runtimeType}');
+  }
+  // An engine with nothing to do after the send says so as it returns.
+  accept();
+  try {
+    await _afterSending(
+      read: read,
+      invalidate: invalidate,
+      alive: alive,
+      draft: draft,
+      clock: clock,
+      acceptedAt: acceptedAt!,
+    );
+  } catch (e) {
+    debugPrint('[myemail] after a send: ${e.runtimeType}');
+  }
+}
+
+/// What a send is followed by once the server has the message: the people
+/// on it suggested first, the folders read again, the lists that show what
+/// it answered drawn again. Timed in the log, beside the engine's own.
+Future<void> _afterSending({
+  required T Function<T>(ProviderListenable<T> provider) read,
+  required void Function(ProviderOrFamily provider) invalidate,
+  required bool Function() alive,
+  required Draft draft,
+  required Stopwatch clock,
+  required int acceptedAt,
+}) async {
   // Suggested first from now on, before the Sent folder syncs them in, and
   // again where one had been taken out of the suggestions.
   final everyone = [...draft.to, ...draft.cc, ...draft.bcc];
   read(sentThisSessionProvider).note(everyone, DateTime.now());
   read(forgottenAddressesProvider.notifier).remember(everyone);
   // A refresh that fails is not the send's: see [_refreshAfter].
+  final folders = Stopwatch();
   if (alive()) {
+    folders.start();
     try {
       await read(foldersProvider.notifier).refreshAccount(draft.accountId);
     } catch (e) {
       debugPrint('[myemail] folder refresh after a send failed: $e');
     }
+    folders.stop();
   }
+  debugPrint('[myemail] send: accepted after $acceptedAt ms; then folders '
+      '${folders.elapsedMilliseconds} ms, all done after '
+      '${clock.elapsedMilliseconds} ms');
   if (!alive()) return;
   // What it replied to or forwarded is marked now, in the cache too, so
   // every list that shows one of them reads it again: its own folder's, and
