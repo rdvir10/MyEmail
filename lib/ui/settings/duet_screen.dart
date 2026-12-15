@@ -126,11 +126,15 @@ class _DuetScreenState extends ConsumerState<DuetScreen>
   }
 
   /// A key typed and not yet kept, kept as the app leaves the front: an
-  /// app swiped away or stopped there never closes the screen.
+  /// app swiped away or stopped there never closes the screen. Not while
+  /// it is only inactive, with the notification shade pulled down, a
+  /// system dialog open or another app in focus beside it: a key half
+  /// typed would be kept, unseen in the hidden field, and refused.
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed ||
-        state == AppLifecycleState.detached) {
+    if (state != AppLifecycleState.hidden &&
+        state != AppLifecycleState.paused &&
+        state != AppLifecycleState.detached) {
       return;
     }
     unawaited(_saveTyped().then((_) {

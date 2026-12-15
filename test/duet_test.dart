@@ -2477,6 +2477,54 @@ void main() {
           findsOneWidget);
     });
 
+    testWidgets('a key half typed is not kept while the app is only '
+        'inactive (the notification shade down)', (tester) async {
+      tester.view.physicalSize = const Size(1000, 1600);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final secrets = MemoryCredentialStore();
+      await secrets.writeSecret(
+          DuetUploader.keyName, 'abcd-efgh-jkmn-pqrs-tuvw-xyz2');
+      final c = ProviderContainer(overrides: [
+        uiStateStoreProvider.overrideWithValue(MemoryUiStateStore()),
+        credentialStoreProvider.overrideWithValue(secrets),
+        mailEngineProvider.overrideWithValue(SampleMailEngine()),
+      ]);
+      addTearDown(c.dispose);
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: c,
+        child: const MaterialApp(home: DuetScreen()),
+      ));
+      await tester.pumpAndSettle();
+      Future<String?> kept() => tester.runAsync<String?>(
+          () => secrets.readSecret(DuetUploader.keyName));
+      final binding = tester.binding;
+      addTearDown(() {
+        binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+        binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      });
+
+      await tester.enterText(find.byKey(const ValueKey('duet-key')), 'AB');
+      await tester.pump();
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pumpAndSettle();
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(await kept(), 'abcd-efgh-jkmn-pqrs-tuvw-xyz2');
+
+      // Typed in full, and the app left: kept.
+      await tester.enterText(
+          find.byKey(const ValueKey('duet-key')), 'bcde-fghj-kmnp-qrst-uvwx-yz23');
+      await tester.pump();
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await tester.pumpAndSettle();
+      expect(await kept(), 'bcde-fghj-kmnp-qrst-uvwx-yz23');
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    });
+
     testWidgets('with nothing waiting, Remove key just removes it (#8)',
         (tester) async {
       final requests = <http.Request>[];
