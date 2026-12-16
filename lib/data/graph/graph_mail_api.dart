@@ -91,6 +91,11 @@ class GraphMailApi {
   /// message opened, came seconds late. Three, which leaves one for the
   /// background sync: it runs in an isolate of its own and counts against
   /// the same four.
+  ///
+  /// A `$batch` counts as one here, but Microsoft runs an unordered one's
+  /// requests up to four at a time on the mailbox, so on its own it can
+  /// fill the four; chained with dependsOn it is one at a time. See
+  /// [wellKnownFolderIds].
   static const maxAtOnce = 3;
 
   int _atOnce = 0;
