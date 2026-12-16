@@ -47,8 +47,10 @@ class PrefsWellKnownFolderStore implements WellKnownFolderStore {
     // Microsoft is simply asked again.
     try {
       final json = jsonDecode(raw) as Map<String, dynamic>;
+      // A copy, not a cast: a cast is checked only as each value is read,
+      // which would be later, outside this try.
       return WellKnownFolders(
-        (json['ids'] as Map<String, dynamic>).cast<String, String>(),
+        Map<String, String>.from(json['ids'] as Map),
         DateTime.parse(json['at'] as String),
       );
     } catch (_) {

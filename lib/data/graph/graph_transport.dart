@@ -74,6 +74,11 @@ class GraphTransport implements ImapTransport, LooksOnce {
   /// Junk folder made later, which until then lists as an ordinary folder,
   /// still there and usable. Asking once a day is nothing against the
   /// hundreds of listings a day the five-minute checks make.
+  ///
+  /// The same day applies to Archive pointed at a different folder in
+  /// Outlook: the old one is still in the walk, so for up to a day it keeps
+  /// the Archive role and the new one lists as ordinary. Rare, and harmless
+  /// while it lasts.
   static const wellKnownKeptFor = Duration(days: 1);
 
   /// The largest message put in a folder in one request; see
@@ -109,14 +114,20 @@ class GraphTransport implements ImapTransport, LooksOnce {
     final kept = wellKnownFolders.read(accountId);
     final now = _clock();
     final age = kept == null ? null : now.difference(kept.askedAt);
-    // An answer with no Inbox in it is no answer: every mailbox has one,
-    // and a listing without it goes without notifications and the unified
-    // Inbox.
-    var why = kept == null || !kept.ids.containsKey('inbox')
+    // A date ahead of now is a clock that was wrong or has been put back,
+    // and says nothing about how old the answer is.
+    var why = kept == null
         ? 'none kept'
         : age!.isNegative || age > wellKnownKeptFor
             ? 'a day old'
             : null;
+
+    // Only refreshing, with an answer from before to fall back on, a
+    // throttle is not waited out: that answer is used at once, and a later
+    // listing tries again. Waited out, every listing in a busy spell sat
+    // through up to three waits of up to thirty seconds for an answer it
+    // already had.
+    var patient = kept == null;
 
     // Where the answer is already known to be needed, both at once: the
     // listing, and the answer to which of them is the Inbox. The lookup is
@@ -129,7 +140,8 @@ class GraphTransport implements ImapTransport, LooksOnce {
     // replace the message this app wrote for the person — "sign in again", or
     // whatever Graph actually said — with wrapper text naming neither.
     final foldersRequest = api.listFolders();
-    var wellKnownRequest = why == null ? null : api.wellKnownFolderIds();
+    var wellKnownRequest =
+        why == null ? null : api.wellKnownFolderIds(waitIfBusy: patient);
     // Registers a handler, so if the listing throws first and this one is
     // never awaited, its failure is not an unhandled asynchronous error.
     // Awaiting it below still surfaces the original.
@@ -140,12 +152,26 @@ class GraphTransport implements ImapTransport, LooksOnce {
     final folders = await foldersRequest;
     final walked = {for (final f in folders) f.id};
 
+    // The answer from before, as far as the walk still finds its folders,
+    // and whether it can stand in for a new one: not if the Inbox it named
+    // has gone, as a listing with no Inbox in it would be stored and read
+    // as the truth. One that named none (a shared mailbox that will not
+    // show its Inbox to a delegate) can: that was the answer.
+    final before = {
+      for (final MapEntry(:key, :value)
+          in kept?.ids.entries ?? const <MapEntry<String, String>>[])
+        if (walked.contains(value)) key: value,
+    };
+    final beforeWillDo = kept != null &&
+        (!kept.ids.containsKey('inbox') || before.containsKey('inbox'));
+
     // A folder the kept answer names that the walk did not find: deleted and
     // made again under a new id, or the kept answer is simply wrong. Asked
     // now, after the walk, since only the walk could tell.
     if (wellKnownRequest == null &&
         kept!.ids.values.any((id) => !walked.contains(id))) {
       why = 'a kept folder is gone';
+      patient = true;
       wellKnownRequest = api.wellKnownFolderIds();
     }
 
@@ -154,7 +180,16 @@ class GraphTransport implements ImapTransport, LooksOnce {
       wellKnown = kept!.ids;
     } else {
       try {
-        final asked = await wellKnownRequest;
+        Map<String, String> asked;
+        try {
+          asked = await wellKnownRequest;
+        } on Exception catch (e) {
+          // Not waited out, and the answer from before will not do after
+          // all, its Inbox gone from the walk: asked again, waiting this
+          // time, as with nothing kept.
+          if (patient || beforeWillDo || !serverOutOfReach(e)) rethrow;
+          asked = await api.wellKnownFolderIds();
+        }
         // Only what the walk found is kept. A name answered with a folder
         // the walk does not list (a hidden one) could never be matched to a
         // folder, and kept, it would read as "gone" at every listing and be
@@ -176,17 +211,11 @@ class GraphTransport implements ImapTransport, LooksOnce {
               '${e.runtimeType}');
         }
       } on Exception catch (e) {
-        // Busy, out of reach or timed out, with an answer from before: that
-        // answer, as far as the walk still finds its folders, rather than a
-        // failed sync. A refusal still surfaces, and so does any failure
-        // with no Inbox kept, as a listing with no Inbox in it would be
-        // stored and read as the truth.
-        final before = {
-          for (final MapEntry(:key, :value) in kept?.ids.entries ??
-                  const <MapEntry<String, String>>[])
-            if (walked.contains(value)) key: value,
-        };
-        if (!before.containsKey('inbox') || !serverOutOfReach(e)) rethrow;
+        // Busy, out of reach or timed out, with an answer from before that
+        // will do: that answer, rather than a failed sync. Its date is left
+        // as it was, so a later listing asks again. A refusal still
+        // surfaces, and so does any failure with nothing kept.
+        if (!beforeWillDo || !serverOutOfReach(e)) rethrow;
         debugPrint('[myemail] could not ask Microsoft which folder is the '
             'Inbox ($why); using the answer kept from before');
         wellKnown = before;

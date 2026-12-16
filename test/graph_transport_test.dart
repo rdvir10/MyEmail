@@ -199,15 +199,18 @@ void main() {
     late MemoryWellKnownFolderStore kept;
     late DateTime now;
 
-    GraphTransport keeping() => GraphTransport(
+    /// Throttles waited out, which tests do not really sit through.
+    late int waits;
+
+    GraphTransport keeping({WellKnownFolderStore? store}) => GraphTransport(
           accountId: 'acct-1',
           idMap: ids,
-          wellKnownFolders: kept,
+          wellKnownFolders: store ?? kept,
           clock: () => now,
           api: GraphMailApi(
             accessToken: ({bool force = false}) async => 'token',
             httpClient: http_testing.MockClient(server.handle),
-            sleep: (_) async {},
+            sleep: (_) async => waits++,
           ),
         );
 
@@ -217,6 +220,7 @@ void main() {
     setUp(() {
       kept = MemoryWellKnownFolderStore();
       now = DateTime.utc(2026, 11, 16, 9);
+      waits = 0;
       server
         ..everyFolderButArchive()
         ..folder(id: 'f-work', name: 'Work');
@@ -288,14 +292,67 @@ void main() {
       expect(server.wellKnownAsked, hasLength(2));
     });
 
-    test('an answer kept with no Inbox in it is asked again', () async {
-      await kept.write(
-          'acct-1', WellKnownFolders(const {'sentitems': 'f-sent'}, now));
+    test('an Inbox the mailbox will not show is an answer, kept for the day',
+        () async {
+      // A shared mailbox may refuse a delegate its Inbox. That is an
+      // answer: asked again at every listing, it was six requests one after
+      // another every five minutes.
+      server.statusInBatch['inbox'] = 403;
+      final t = keeping();
+
+      final folders = await t.listFolders();
+      await t.listFolders();
+
+      expect(roleOf(folders, 'Inbox'), FolderRole.user);
+      expect(roleOf(folders, 'Sent Items'), FolderRole.sent);
+      expect(server.wellKnownAsked, hasLength(2),
+          reason: 'the chain, then those it left unasked; not again after');
+      expect([for (final r in server.wellKnownAsked.last) r['id']],
+          ['drafts', 'sentitems', 'deleteditems', 'junkemail', 'archive']);
+      expect(server.wellKnownAsked.last.map((r) => r['dependsOn']),
+          everyElement(isNull),
+          reason: 'together, not one round each');
+    });
+
+    test('a name left out of the reply is no answer, and asked again',
+        () async {
+      server.omittedInBatch['inbox'] = 1;
 
       final folders = await keeping().listFolders();
 
       expect(roleOf(folders, 'Inbox'), FolderRole.inbox);
+      expect(kept.read('acct-1')!.ids['inbox'], 'f-inbox');
+    });
+
+    test('a kept date ahead of now is asked again', () async {
+      // A clock put back says nothing about how old the answer is.
+      await kept.write(
+          'acct-1',
+          WellKnownFolders(const {'inbox': 'f-inbox'},
+              now.add(const Duration(hours: 2))));
+
+      await keeping().listFolders();
+
       expect(server.wellKnownAsked, hasLength(1));
+    });
+
+    test('a folder Microsoft names that the walk does not list is not kept',
+        () async {
+      // A hidden one. Kept, it would read as gone at every listing.
+      server.wellKnown['archive'] = 'f-hidden';
+      final t = keeping();
+
+      await t.listFolders();
+      await t.listFolders();
+
+      expect(kept.read('acct-1')!.ids, isNot(contains('archive')));
+      expect(server.wellKnownAsked, hasLength(1));
+    });
+
+    test('an answer that cannot be kept still lists', () async {
+      final folders = await keeping(store: _UnwritableStore()).listFolders();
+
+      expect(roleOf(folders, 'Inbox'), FolderRole.inbox);
     });
 
     test('Microsoft too busy to answer: the kept answer, not a failed sync',
@@ -311,6 +368,48 @@ void main() {
       expect(roleOf(folders, 'Sent Items'), FolderRole.sent);
       expect(kept.read('acct-1')!.askedAt, DateTime.utc(2026, 11, 16, 9),
           reason: 'still old, so the next listing asks again');
+      expect(waits, 0,
+          reason: 'only refreshing: not waited out, every listing in a '
+              'busy spell sitting through it');
+      expect(server.wellKnownAsked, hasLength(2));
+    });
+
+    test('a day old, its Inbox gone and Microsoft busy: waited out after all',
+        () async {
+      await kept.write(
+          'acct-1',
+          WellKnownFolders(const {'inbox': 'f-old-inbox'},
+              now.subtract(const Duration(days: 2))));
+      // Once for the ask that does not wait, once for the one that does.
+      server.throttledInBatch['inbox'] = 2;
+
+      final folders = await keeping().listFolders();
+
+      expect(roleOf(folders, 'Inbox'), FolderRole.inbox);
+      expect(waits, 1);
+    });
+
+    test('a kept Inbox gone from the walk is not fallen back on', () async {
+      // A listing with no Inbox in it would be stored and read as the truth.
+      await kept.write(
+          'acct-1', WellKnownFolders(const {'inbox': 'f-old-inbox'}, now));
+      server.throttledInBatch['inbox'] = 99;
+
+      await expectLater(
+        keeping().listFolders(),
+        throwsA(isA<ServerUnreachable>()),
+      );
+    });
+
+    test('a refusal still surfaces with an answer kept', () async {
+      // Only Microsoft busy or out of reach is covered for by the answer
+      // from before. A refusal is something to be told.
+      final t = keeping();
+      await t.listFolders();
+      now = now.add(const Duration(days: 2));
+      server.refuseWellKnownBatch = 403;
+
+      await expectLater(t.listFolders(), throwsA(isA<AccessDenied>()));
     });
 
     test('with nothing kept, Microsoft too busy still fails the listing',
@@ -473,6 +572,24 @@ void main() {
           reason: 'only what the 424 left unasked, and not the 404 again');
     });
 
+    test('a chain failing behind nothing that failed is an error', () async {
+      // The first of a chain depends on nothing. Every name 424 is
+      // Microsoft not keeping to its rules; asked again it would go round
+      // for ever.
+      for (final name in GraphMailApi.wellKnownNames) {
+        server.statusInBatch[name] = 424;
+      }
+      final api = GraphMailApi(
+        accessToken: ({bool force = false}) async => 'token',
+        httpClient: http_testing.MockClient(server.handle),
+      );
+
+      await expectLater(
+        api.wellKnownFolderIds().timeout(const Duration(seconds: 5)),
+        throwsA(isA<GraphUnavailable>()),
+      );
+    });
+
     test('a missing Archive at the end is a 404 and asked no more', () async {
       server.everyFolderButArchive();
 
@@ -489,16 +606,19 @@ void main() {
       // listed as an ordinary folder.
       server
         ..everyFolderButArchive()
-        ..throttledInBatch['inbox'] = 1;
+        ..throttledInBatch['sentitems'] = 1;
 
       final folders = await patientTransport.listFolders();
 
-      expect(folders.firstWhere((f) => f.path == 'Inbox').role,
-          FolderRole.inbox);
+      expect(folders.firstWhere((f) => f.path == 'Sent Items').role,
+          FolderRole.sent);
       expect(folders.firstWhere((f) => f.path == 'Deleted Items').role,
           FolderRole.deleted);
-      expect(server.batches, 2,
-          reason: 'the throttled name, and those chained behind it, once');
+      expect(server.wellKnownAsked, hasLength(2));
+      expect([for (final r in server.wellKnownAsked.last) r['id']],
+          ['sentitems', 'deleteditems', 'junkemail', 'archive'],
+          reason: 'the throttled name and those chained behind it, once; '
+              'not those already answered');
     });
 
     test('and one that stays throttled fails the listing instead', () async {
@@ -4039,6 +4159,19 @@ class _SendsNothing extends SmtpSender {
 }
 
 /// A Graph mailbox in memory, answering the endpoints the transport uses.
+/// A store that cannot write, as preferences that fail would.
+class _UnwritableStore implements WellKnownFolderStore {
+  @override
+  WellKnownFolders? read(String accountId) => null;
+
+  @override
+  Future<void> write(String accountId, WellKnownFolders known) =>
+      Future.error(StateError('full'));
+
+  @override
+  Future<void> delete(String accountId) async {}
+}
+
 class _FakeGraph {
   final Map<String, Map<String, Object?>> folders = {};
   final Map<String, Map<String, Object?>> messages = {};
@@ -4112,6 +4245,17 @@ class _FakeGraph {
 
   /// Names whose lookup inside a batch is throttled, and how many times.
   final Map<String, int> throttledInBatch = {};
+
+  /// Names whose lookup inside a batch is answered with this status, as a
+  /// shared mailbox that will not show a delegate its Inbox answers 403.
+  final Map<String, int> statusInBatch = {};
+
+  /// Names left out of a batch's reply altogether, and how many times.
+  final Map<String, int> omittedInBatch = {};
+
+  /// Refuse the whole batch asking which folder is the Inbox with this
+  /// status.
+  int? refuseWellKnownBatch;
 
   /// How many times a folder's messages were paged through. A sync asks the
   /// same question three or four times over and they should share an answer.
@@ -4420,6 +4564,15 @@ class _FakeGraph {
         wellKnownAsked.add([
           for (final r in requests) (r as Map).cast<String, Object?>(),
         ]);
+        if (refuseWellKnownBatch case final status?) {
+          return http.Response(
+            jsonEncode({
+              'error': {'code': 'ErrorAccessDenied', 'message': 'No.'},
+            }),
+            status,
+            headers: const {'content-type': 'application/json'},
+          );
+        }
       }
       // In order, as Graph runs a chain: a request whose dependsOn names one
       // that failed is not run, and answers 424 Failed Dependency.
@@ -4435,6 +4588,17 @@ class _FakeGraph {
             'status': 424,
             'body': {
               'error': {'code': 'FailedDependency'},
+            },
+          };
+        } else if ((omittedInBatch[r['id']] ?? 0) > 0) {
+          omittedInBatch[r['id']] = omittedInBatch[r['id']]! - 1;
+          continue;
+        } else if (statusInBatch[r['id']] case final status?) {
+          response = {
+            'id': r['id'],
+            'status': status,
+            'body': {
+              'error': {'code': 'Forced'},
             },
           };
         } else if ((throttledInBatch[r['id']] ?? 0) > 0) {

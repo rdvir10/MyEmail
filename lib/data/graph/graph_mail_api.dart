@@ -286,11 +286,21 @@ class GraphMailApi {
   /// it will resolve these names to the right folder in any mailbox, in any
   /// language. GraphTransport keeps the answer, and asks this rarely.
   ///
-  /// A name the mailbox does not have simply does not appear. Archive is the
-  /// common case — plenty of mailboxes have never had one.
-  Future<Map<String, String>> wellKnownFolderIds() async {
+  /// Every name is answered or this throws. A name Microsoft said it has
+  /// no folder for, or would not show (a 404, a 403), simply does not
+  /// appear: that is an answer. Archive is the common case — plenty of
+  /// mailboxes have never had one — and a shared mailbox may not let a
+  /// delegate see its Inbox. A name that was throttled, met a fault or was
+  /// left out of the reply is no answer, and is asked again.
+  ///
+  /// Throttled with [waitIfBusy] false, this throws at once rather than
+  /// waiting it out: for a caller that has an answer from before to use.
+  Future<Map<String, String>> wellKnownFolderIds({
+    bool waitIfBusy = true,
+  }) async {
     final found = <String, String>{};
     var asking = wellKnownNames;
+    var chained = true;
     for (var throttled = 0;;) {
       // One request, not one per name. Six at once was a burst, and a burst
       // is what Graph throttles hardest — adding an account could fail
@@ -308,7 +318,7 @@ class GraphMailApi {
           for (final (i, name) in asking.indexed)
             {
               'id': name,
-              if (i > 0) 'dependsOn': [asking[i - 1]],
+              if (chained && i > 0) 'dependsOn': [asking[i - 1]],
               'method': 'GET',
               'url': '/$_me/mailFolders/$name?\$select=id',
             },
@@ -316,46 +326,47 @@ class GraphMailApi {
       });
 
       // A batch answers 200 even when the requests inside it did not, so
-      // each one carries its own status. A 404 is a mailbox with no Archive,
-      // which is ordinary. A 429 or a 5xx is no answer at all: Graph
-      // throttles the requests inside a batch one by one. Read as "no such
-      // folder", a throttled Inbox was listed as an ordinary folder, and the
-      // account went without notifications, the unified Inbox and Undo
-      // until a later listing happened to get through.
+      // each one carries its own status. A 429 or a 5xx is no answer at
+      // all: Graph throttles the requests inside a batch one by one. Read
+      // as "no such folder", a throttled Inbox was listed as an ordinary
+      // folder, and the account went without notifications, the unified
+      // Inbox and Undo until a later listing happened to get through.
       //
       // A 424 is no answer either: in a chain, everything after a request
-      // that failed fails with it, unasked. After a 404 those are asked
-      // again straight away, the 404 itself not again; Archive goes last,
-      // being the one most often missing. After a 429 they wait with it.
+      // that failed fails with it, unasked. Archive goes last, being the
+      // one most often missing, so its 404 fails nothing.
       final responses = json['responses'];
       final byName = {
         for (final entry in responses is List ? responses : const [])
           if (entry is Map && entry['id'] is String)
             entry['id'] as String: entry,
       };
-      final again = <String>[];
-      var busy = false;
+      final busyNames = <String>[];
+      final unasked = <String>[];
+      var refused = false;
       var wait = Duration.zero;
       for (final name in asking) {
         final entry = byName[name];
-        if (entry == null) continue;
-        final status = entry['status'];
+        final status = entry?['status'];
         if (status == 200) {
-          final body = entry['body'];
+          final body = entry!['body'];
           final id = body is Map ? body['id'] : null;
           if (id is String && id.isNotEmpty) found[name] = id;
-        } else if (status == 429 || (status is int && status >= 500)) {
-          again.add(name);
-          busy = true;
-          final asked = _innerRetryAfter(entry['headers']);
-          if (asked > wait) wait = asked;
         } else if (status == 424) {
-          again.add(name);
+          unasked.add(name);
+        } else if (status is! int || status == 429 || status >= 500) {
+          busyNames.add(name);
+          final asked = _innerRetryAfter(entry?['headers']);
+          if (asked > wait) wait = asked;
+        } else {
+          refused = true;
         }
       }
-      if (again.isEmpty) return found;
-      if (busy) {
-        if (throttled >= maxThrottleRetries || wait > maxThrottleWait) {
+      if (busyNames.isEmpty && unasked.isEmpty) return found;
+      if (busyNames.isNotEmpty) {
+        if (!waitIfBusy ||
+            throttled >= maxThrottleRetries ||
+            wait > maxThrottleWait) {
           // Busy, which passes: not a refusal. A change kept for later is
           // tried again for this, not given up on.
           throw const GraphUnavailable(
@@ -365,17 +376,29 @@ class GraphMailApi {
         }
         throttled++;
         await _waitOut(wait, 'which folders are the Inbox and the rest');
-      } else if (again.length >= asking.length) {
-        // Nothing answered and nothing busy. The first of a chain depends
-        // on nothing and always has an answer of its own, so this is
-        // Microsoft not keeping to its rules, and asking the same again
-        // would go round for ever.
+        // With what was left unasked behind it, in a chain again.
+        asking = [
+          for (final name in asking)
+            if (busyNames.contains(name) || unasked.contains(name)) name,
+        ];
+        chained = true;
+      } else if (refused) {
+        // Left unasked behind a folder that is not there or not to be
+        // seen. All of them at once, not a chain again: a chain would stop
+        // at the next one missing, and a shared mailbox whose Inbox is
+        // closed to the delegate was six requests one after another. A
+        // handful together, now and then, is not what was throttled.
+        asking = unasked;
+        chained = false;
+      } else {
+        // Failed behind nothing that failed. The first of a chain depends
+        // on nothing, so this is Microsoft not keeping to its own rules,
+        // and asking the same again would go round for ever.
         throw const GraphUnavailable(
           'Microsoft would not say which folder is the Inbox. '
           'Try again shortly.',
         );
       }
-      asking = again;
     }
   }
 

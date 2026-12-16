@@ -110,7 +110,14 @@ void main() {
 
     test('nothing stored, or nothing readable, reads as nothing', () async {
       expect(known.read('acct'), isNull);
-      for (final raw in ['not json', '[]', '{"ids":{"inbox":1}}', '{}']) {
+      for (final raw in [
+        'not json',
+        '[]',
+        '{}',
+        '{"ids":{"inbox":"x"}}',
+        // Read as kept, this threw later, outside any guard.
+        '{"ids":{"inbox":1},"at":"2026-11-16T09:00:00.000Z"}',
+      ]) {
         await prefs.setString('graph.wellKnown.v1.acct', raw);
         expect(known.read('acct'), isNull, reason: raw);
       }
