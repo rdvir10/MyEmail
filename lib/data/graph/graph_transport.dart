@@ -79,6 +79,13 @@ class GraphTransport implements ImapTransport, LooksOnce {
   /// Outlook: the old one is still in the walk, so for up to a day it keeps
   /// the Archive role and the new one lists as ordinary. Rare, and harmless
   /// while it lasts.
+  ///
+  /// On a shared mailbox it can last: an Archive pointed at a folder the
+  /// delegate may not open is refused at every ask, and a name kept before
+  /// and refused now keeps its folder while that folder is in the walk (see
+  /// [listFolders]), so the old one stays Archive for good. That is the
+  /// price of a refusal in passing not taking a shared mailbox's Inbox or
+  /// Deleted Items away for a day.
   static const wellKnownKeptFor = Duration(days: 1);
 
   /// How old the answer can grow before a throttle met refreshing it is
@@ -155,7 +162,8 @@ class GraphTransport implements ImapTransport, LooksOnce {
     // never awaited, its failure is not an unhandled asynchronous error.
     // Awaiting it below still surfaces the original.
     if (wellKnownRequest != null) {
-      unawaited(wellKnownRequest.catchError((_) => <String, String>{}));
+      unawaited(wellKnownRequest.catchError(
+          (_) => (ids: <String, String>{}, whole: false)));
     }
 
     final folders = await foldersRequest;
@@ -190,7 +198,7 @@ class GraphTransport implements ImapTransport, LooksOnce {
       wellKnown = kept!.ids;
     } else {
       try {
-        Map<String, String> asked;
+        WellKnownAnswer asked;
         try {
           asked = await wellKnownRequest;
         } on Exception catch (e) {
@@ -201,34 +209,48 @@ class GraphTransport implements ImapTransport, LooksOnce {
           asked = await api.wellKnownFolderIds();
         }
         // Only what the walk found is kept. A name answered with a folder
-        // the walk does not list (a hidden one) could never be matched to a
-        // folder, and kept, it would read as "gone" at every listing and be
-        // asked about every time.
+        // the walk does not list (a hidden one) could never be matched to
+        // a folder, and kept, it would read as "gone" at every listing
+        // and be asked about every time.
+        final ids = asked.ids;
         wellKnown = {
-          for (final MapEntry(:key, :value) in asked.entries)
+          for (final MapEntry(:key, :value) in ids.entries)
             if (walked.contains(value)) key: value,
           // A name kept before and refused now, its folder still in the
           // walk: the folder is there, so the refusal is more likely a
-          // passing one than the folder no longer being what it was. Kept,
-          // rather than a shared mailbox's Deleted Items or Inbox going
-          // ordinary for a day. A folder that really stopped being one
-          // keeps its place until it is deleted.
+          // passing one than the folder no longer being what it was.
+          // Kept, rather than Deleted Items or the Inbox going ordinary:
+          // for a day on a shared mailbox, and on the own mailbox, whose
+          // refusals are left out of an answer that is not kept, for as
+          // long as the refusal lasts. With no Deleted Items, every delete
+          // is for good. A folder that really stopped being one keeps its
+          // place until it is deleted. Not where the new answer gives that
+          // folder to another name: one folder, one role.
           for (final MapEntry(:key, :value)
               in kept?.ids.entries ?? const <MapEntry<String, String>>[])
-            if (!asked.containsKey(key) && walked.contains(value))
+            if (!ids.containsKey(key) &&
+                !ids.containsValue(value) &&
+                walked.contains(value))
               key: value,
         };
         debugPrint('[myemail] asked Microsoft which folders are the Inbox '
             'and the rest ($why): ${wellKnown.length} of '
-            '${GraphMailApi.wellKnownNames.length} found');
-        try {
-          await wellKnownFolders.write(
-              accountId, WellKnownFolders(wellKnown, now));
-        } catch (e) {
-          // Not kept is only asked again next time; the listing has its
-          // answer either way.
-          debugPrint('[myemail] could not keep which folder is the Inbox: '
-              '${e.runtimeType}');
+            '${GraphMailApi.wellKnownNames.length} found'
+            '${asked.whole ? '' : ', some refused, not kept'}');
+        // Not whole: an own mailbox that refused one it must have, every
+        // time it was asked. Used for this listing, as Microsoft said it,
+        // and not kept, so the next listing asks again and a refusal is
+        // never taken for a day's truth.
+        if (asked.whole) {
+          try {
+            await wellKnownFolders.write(
+                accountId, WellKnownFolders(wellKnown, now));
+          } catch (e) {
+            // Not kept is only asked again next time; the listing has its
+            // answer either way.
+            debugPrint('[myemail] could not keep which folder is the '
+                'Inbox: ${e.runtimeType}');
+          }
         }
       } on Exception catch (e) {
         // Busy, out of reach or timed out, with an answer from before that

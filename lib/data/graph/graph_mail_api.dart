@@ -303,18 +303,24 @@ class GraphMailApi {
   /// delegate see its Inbox. A name that was throttled, met a fault or was
   /// left out of the reply is no answer, and is asked again.
   ///
-  /// So is a refusal of any of [alwaysThere] on the account's own mailbox,
-  /// which has every one of them. Taken for an answer, one refused by a
-  /// passing fault was kept for a day: with no Deleted Items, every delete
-  /// was for good, with no Undo; with no Inbox, no notifications.
+  /// So, at first, is a refusal of any of [alwaysThere] on the account's
+  /// own mailbox, which has every one of them. Taken for an answer, one
+  /// refused by a passing fault was kept for a day: with no Deleted Items,
+  /// every delete was for good, with no Undo; with no Inbox, no
+  /// notifications. It is asked once more. Refused again, it is left out
+  /// and the answer is marked not [WellKnownAnswer.whole]: some mailboxes
+  /// never had all of them made, and throwing there failed every listing,
+  /// as nothing was ever kept to fall back on.
   ///
   /// Throttled with [waitIfBusy] false, this throws at once rather than
-  /// waiting it out, the batch itself included: for a caller that has an
-  /// answer from before to use.
-  Future<Map<String, String>> wellKnownFolderIds({
+  /// waiting it out, the batch itself included, and a refusal is not asked
+  /// again: for a caller that has an answer from before to use.
+  Future<WellKnownAnswer> wellKnownFolderIds({
     bool waitIfBusy = true,
   }) async {
     final found = <String, String>{};
+    var whole = true;
+    var askedAgainForRefusal = false;
     var asking = wellKnownNames;
     for (var throttled = 0;;) {
       // One request, not one per name. Six at once was a burst, and a burst
@@ -361,6 +367,7 @@ class GraphMailApi {
             entry['id'] as String: entry,
       };
       final busyNames = <String>[];
+      final refusedHere = <String>[];
       final unasked = <String>[];
       var refused = false;
       var wait = Duration.zero;
@@ -378,13 +385,34 @@ class GraphMailApi {
             status >= 500 ||
             (mailbox == null && alwaysThere.contains(name))) {
           busyNames.add(name);
+          if (status is int && status < 500 && status != 429) {
+            refusedHere.add(name);
+          }
           final asked = _innerRetryAfter(entry?['headers']);
           if (asked > wait) wait = asked;
         } else {
           refused = true;
         }
       }
-      if (busyNames.isEmpty && unasked.isEmpty) return found;
+      if (busyNames.isEmpty && unasked.isEmpty) {
+        return (ids: found, whole: whole);
+      }
+      // Nothing busy but the own mailbox refusing, and it has been asked
+      // again (or is not to be): left out, and what was behind it asked.
+      // Once, not three times: a passing fault is caught by asking once
+      // more, and a mailbox that always refuses one would otherwise sit
+      // through three waits at every listing.
+      if (busyNames.isNotEmpty &&
+          refusedHere.length == busyNames.length &&
+          (!waitIfBusy ||
+              askedAgainForRefusal ||
+              throttled >= maxThrottleRetries ||
+              wait > maxThrottleWait)) {
+        whole = false;
+        if (unasked.isEmpty) return (ids: found, whole: whole);
+        asking = unasked;
+        continue;
+      }
       if (busyNames.isNotEmpty) {
         if (!waitIfBusy ||
             throttled >= maxThrottleRetries ||
@@ -397,6 +425,9 @@ class GraphMailApi {
           );
         }
         throttled++;
+        if (refusedHere.length == busyNames.length) {
+          askedAgainForRefusal = true;
+        }
         await _waitOut(wait, 'which folders are the Inbox and the rest');
         // With what was left unasked behind it, in a chain again.
         asking = [
@@ -1845,6 +1876,12 @@ class GraphRequest {
 /// What one request of [GraphMailApi.batch] came back with: its JSON, and
 /// the failure it amounts to where it did not work.
 typedef GraphAnswer = ({Map<String, Object?> json, Exception? failure});
+
+/// What [GraphMailApi.wellKnownFolderIds] found: well-known name to folder
+/// id, and whether every name was answered. Not [whole] where one the
+/// account's own mailbox must have was refused every time it was asked:
+/// good for the listing in hand, not to be kept.
+typedef WellKnownAnswer = ({Map<String, String> ids, bool whole});
 
 /// One file on a message, as Graph describes it.
 class GraphAttachment {

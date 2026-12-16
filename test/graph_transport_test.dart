@@ -336,25 +336,71 @@ void main() {
       expect(waits, 1, reason: 'asked again, as a throttle is');
     });
 
-    test('on the own mailbox, a kept folder refused on a refresh keeps its '
-        'role, that listing and the next', () async {
-      for (final (name, path) in [
-        ('deleteditems', 'Deleted Items'),
-        ('inbox', 'Inbox'),
+    test('on the own mailbox, a kept folder refused every time keeps its '
+        'role from the kept answer, which is not overwritten', () async {
+      // The refusal is left out of an answer that is not kept, and the
+      // kept answer carries the folder forward (a name kept before and
+      // refused now, its folder still in the walk): on a refresh that does
+      // not wait, and on one days old that does.
+      for (final (name, path, days) in [
+        ('deleteditems', 'Deleted Items', 2),
+        ('inbox', 'Inbox', 2),
+        ('junkemail', 'Junk Email', 2),
+        ('junkemail', 'Junk Email', 4),
       ]) {
         kept = MemoryWellKnownFolderStore();
         now = DateTime.utc(2026, 11, 16, 9);
         server.statusInBatch.clear();
         final t = keeping();
         await t.listFolders();
-        now = now.add(const Duration(days: 2));
+        final askedAt = kept.read('acct-1')!.askedAt;
+        now = now.add(Duration(days: days));
         server.statusInBatch[name] = 404;
 
         expect(roleOf(await t.listFolders(), path), isNot(FolderRole.user),
-            reason: name);
+            reason: '$name, $days days');
         expect(roleOf(await t.listFolders(), path), isNot(FolderRole.user),
-            reason: name);
+            reason: '$name, $days days');
+        expect(kept.read('acct-1')!.askedAt, askedAt,
+            reason: 'a refusal is not kept: $name, $days days');
       }
+    });
+
+    test('an own mailbox that always refuses one it must have still lists, '
+        'and nothing is kept', () async {
+      // Some mailboxes never had all their default folders made. Thrown,
+      // every listing failed, with nothing ever kept to fall back on.
+      server.statusInBatch['junkemail'] = 404;
+      final t = keeping();
+
+      final folders = await t.listFolders();
+      final askedOnce = server.wellKnownAsked.length;
+      await t.listFolders();
+
+      expect(roleOf(folders, 'Junk Email'), FolderRole.user);
+      expect(roleOf(folders, 'Deleted Items'), FolderRole.deleted);
+      expect(kept.read('acct-1'), isNull);
+      expect(server.wellKnownAsked.length, greaterThan(askedOnce),
+          reason: 'asked again at the next listing');
+      expect(waits, 2, reason: 'asked once more per listing, not three times');
+    });
+
+    test('a kept folder the new answer gives to another name keeps one role',
+        () async {
+      // Carrying a refused name's folder forward must not give that folder
+      // a second role the new answer already gave it.
+      server.folder(id: 'f-arch', name: 'Archive', wellKnown: 'archive');
+      final t = sharing();
+      await t.listFolders();
+      now = now.add(const Duration(days: 2));
+      server
+        ..statusInBatch['archive'] = 403
+        ..wellKnown['junkemail'] = 'f-arch';
+
+      final folders = await t.listFolders();
+
+      expect(roleOf(folders, 'Archive'), FolderRole.junk);
+      expect(kept.read('acct-1')!.ids, isNot(contains('archive')));
     });
 
     test('on a shared mailbox, a kept folder refused now but still there '
