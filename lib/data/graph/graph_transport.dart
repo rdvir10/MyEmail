@@ -81,6 +81,12 @@ class GraphTransport implements ImapTransport, LooksOnce {
   /// while it lasts.
   static const wellKnownKeptFor = Duration(days: 1);
 
+  /// How old the answer can grow before a throttle met refreshing it is
+  /// waited out after all, as with nothing kept. Not waiting is for a busy
+  /// spell; a spell that runs for days would otherwise leave the answer
+  /// never checked.
+  static const wellKnownWaitedForAfter = Duration(days: 3);
+
   /// The largest message put in a folder in one request; see
   /// [appendMessage]. Lowered by tests, for the reason GraphSender gives
   /// for its own.
@@ -126,8 +132,11 @@ class GraphTransport implements ImapTransport, LooksOnce {
     // throttle is not waited out: that answer is used at once, and a later
     // listing tries again. Waited out, every listing in a busy spell sat
     // through up to three waits of up to thirty seconds for an answer it
-    // already had.
-    var patient = kept == null;
+    // already had. Unless the answer is days old (see
+    // [wellKnownWaitedForAfter]), or its date says nothing.
+    var patient = kept == null ||
+        age!.isNegative ||
+        age > wellKnownWaitedForAfter;
 
     // Where the answer is already known to be needed, both at once: the
     // listing, and the answer to which of them is the Inbox. The lookup is
@@ -170,9 +179,10 @@ class GraphTransport implements ImapTransport, LooksOnce {
     // now, after the walk, since only the walk could tell.
     if (wellKnownRequest == null &&
         kept!.ids.values.any((id) => !walked.contains(id))) {
+      // Waited out: the answer kept is known to be wrong somewhere.
       why = 'a kept folder is gone';
       patient = true;
-      wellKnownRequest = api.wellKnownFolderIds();
+      wellKnownRequest = api.wellKnownFolderIds(waitIfBusy: patient);
     }
 
     Map<String, String> wellKnown;
@@ -197,6 +207,16 @@ class GraphTransport implements ImapTransport, LooksOnce {
         wellKnown = {
           for (final MapEntry(:key, :value) in asked.entries)
             if (walked.contains(value)) key: value,
+          // A name kept before and refused now, its folder still in the
+          // walk: the folder is there, so the refusal is more likely a
+          // passing one than the folder no longer being what it was. Kept,
+          // rather than a shared mailbox's Deleted Items or Inbox going
+          // ordinary for a day. A folder that really stopped being one
+          // keeps its place until it is deleted.
+          for (final MapEntry(:key, :value)
+              in kept?.ids.entries ?? const <MapEntry<String, String>>[])
+            if (!asked.containsKey(key) && walked.contains(value))
+              key: value,
         };
         debugPrint('[myemail] asked Microsoft which folders are the Inbox '
             'and the rest ($why): ${wellKnown.length} of '

@@ -94,8 +94,8 @@ class GraphMailApi {
   ///
   /// A `$batch` counts as one here, but Microsoft runs an unordered one's
   /// requests up to four at a time on the mailbox, so on its own it can
-  /// fill the four; chained with dependsOn it is one at a time. See
-  /// [wellKnownFolderIds].
+  /// fill the four: [batch]'s moves, marks and deletes can. Chained with
+  /// dependsOn it is one at a time, as [wellKnownFolderIds] always is.
   static const maxAtOnce = 3;
 
   int _atOnce = 0;
@@ -156,6 +156,16 @@ class GraphMailApi {
     'junkemail',
     'archive',
   ];
+
+  /// The ones every Exchange mailbox has: all but Archive. See
+  /// [wellKnownFolderIds].
+  static const alwaysThere = {
+    'inbox',
+    'drafts',
+    'sentitems',
+    'deleteditems',
+    'junkemail',
+  };
 
   /// What a message list needs. Asking for everything would pull each body
   /// down with its list row, which is the difference between a folder opening
@@ -293,14 +303,19 @@ class GraphMailApi {
   /// delegate see its Inbox. A name that was throttled, met a fault or was
   /// left out of the reply is no answer, and is asked again.
   ///
+  /// So is a refusal of any of [alwaysThere] on the account's own mailbox,
+  /// which has every one of them. Taken for an answer, one refused by a
+  /// passing fault was kept for a day: with no Deleted Items, every delete
+  /// was for good, with no Undo; with no Inbox, no notifications.
+  ///
   /// Throttled with [waitIfBusy] false, this throws at once rather than
-  /// waiting it out: for a caller that has an answer from before to use.
+  /// waiting it out, the batch itself included: for a caller that has an
+  /// answer from before to use.
   Future<Map<String, String>> wellKnownFolderIds({
     bool waitIfBusy = true,
   }) async {
     final found = <String, String>{};
     var asking = wellKnownNames;
-    var chained = true;
     for (var throttled = 0;;) {
       // One request, not one per name. Six at once was a burst, and a burst
       // is what Graph throttles hardest — adding an account could fail
@@ -313,17 +328,21 @@ class GraphMailApi {
       // anything else under way, made a fifth, which was turned away. This
       // was the request Microsoft throttled most. In a chain the batch is
       // one request on the mailbox at a time.
-      final json = await _post(Uri.parse('$base/\$batch'), {
-        'requests': [
-          for (final (i, name) in asking.indexed)
-            {
-              'id': name,
-              if (chained && i > 0) 'dependsOn': [asking[i - 1]],
-              'method': 'GET',
-              'url': '/$_me/mailFolders/$name?\$select=id',
-            },
-        ],
-      });
+      final json = await _post(
+        Uri.parse('$base/\$batch'),
+        {
+          'requests': [
+            for (final (i, name) in asking.indexed)
+              {
+                'id': name,
+                if (i > 0) 'dependsOn': [asking[i - 1]],
+                'method': 'GET',
+                'url': '/$_me/mailFolders/$name?\$select=id',
+              },
+          ],
+        },
+        waitIfBusy: waitIfBusy,
+      );
 
       // A batch answers 200 even when the requests inside it did not, so
       // each one carries its own status. A 429 or a 5xx is no answer at
@@ -354,7 +373,10 @@ class GraphMailApi {
           if (id is String && id.isNotEmpty) found[name] = id;
         } else if (status == 424) {
           unasked.add(name);
-        } else if (status is! int || status == 429 || status >= 500) {
+        } else if (status is! int ||
+            status == 429 ||
+            status >= 500 ||
+            (mailbox == null && alwaysThere.contains(name))) {
           busyNames.add(name);
           final asked = _innerRetryAfter(entry?['headers']);
           if (asked > wait) wait = asked;
@@ -381,15 +403,13 @@ class GraphMailApi {
           for (final name in asking)
             if (busyNames.contains(name) || unasked.contains(name)) name,
         ];
-        chained = true;
       } else if (refused) {
         // Left unasked behind a folder that is not there or not to be
-        // seen. All of them at once, not a chain again: a chain would stop
-        // at the next one missing, and a shared mailbox whose Inbox is
-        // closed to the delegate was six requests one after another. A
-        // handful together, now and then, is not what was throttled.
+        // seen: those, in a chain again. Unchained they were five at once
+        // beside the walk, the burst this chain is here to avoid. Each
+        // round answers at least its first, so it ends; and the answer is
+        // kept, so it is not every listing.
         asking = unasked;
-        chained = false;
       } else {
         // Failed behind nothing that failed. The first of a chain depends
         // on nothing, so this is Microsoft not keeping to its own rules,
@@ -1517,10 +1537,17 @@ class GraphMailApi {
     _own = null;
   }
 
-  Future<Map<String, Object?>> _post(Uri uri, Map<String, Object?> body) =>
-      _send(http.Request('POST', uri)
-        ..headers['Content-Type'] = 'application/json'
-        ..body = jsonEncode(body));
+  Future<Map<String, Object?>> _post(
+    Uri uri,
+    Map<String, Object?> body, {
+    bool waitIfBusy = true,
+  }) =>
+      _send(
+        http.Request('POST', uri)
+          ..headers['Content-Type'] = 'application/json'
+          ..body = jsonEncode(body),
+        waitIfBusy: waitIfBusy,
+      );
 
   Future<Map<String, Object?>> _patch(Uri uri, Map<String, Object?> body) =>
       _send(http.Request('PATCH', uri)
@@ -1571,7 +1598,13 @@ class GraphMailApi {
   /// most, a file for an attachment or an `.eml`, nothing at all for an
   /// invitation answer. The last two used to go round it, so a throttled
   /// download or answer failed at once where everything else waited.
-  Future<http.Response> _exchange(http.Request request) async {
+  ///
+  /// With [waitIfBusy] false a throttle is handed straight back, for a
+  /// caller with an answer from before that it would rather use.
+  Future<http.Response> _exchange(
+    http.Request request, {
+    bool waitIfBusy = true,
+  }) async {
     for (var attempt = 0;; attempt++) {
       // Copies, so the one given is never sent and can be copied again.
       final response = await _authorised(() => _copyOf(request));
@@ -1580,13 +1613,18 @@ class GraphMailApi {
       // whole remedy, and doing it here means nothing above this ever has to
       // know it happened.
       final wait = _retryAfter(response);
-      if (wait == null || attempt >= maxThrottleRetries) return response;
+      if (wait == null || !waitIfBusy || attempt >= maxThrottleRetries) {
+        return response;
+      }
       await _waitOut(wait, '${request.method} ${request.url.path}');
     }
   }
 
-  Future<Map<String, Object?>> _send(http.Request request) async =>
-      _json(await _exchange(request));
+  Future<Map<String, Object?>> _send(
+    http.Request request, {
+    bool waitIfBusy = true,
+  }) async =>
+      _json(await _exchange(request, waitIfBusy: waitIfBusy));
 
   /// What Graph answered, as JSON, or the failure it amounts to.
   ///

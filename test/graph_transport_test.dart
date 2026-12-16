@@ -202,7 +202,8 @@ void main() {
     /// Throttles waited out, which tests do not really sit through.
     late int waits;
 
-    GraphTransport keeping({WellKnownFolderStore? store}) => GraphTransport(
+    GraphTransport keeping({WellKnownFolderStore? store, String? mailbox}) =>
+        GraphTransport(
           accountId: 'acct-1',
           idMap: ids,
           wellKnownFolders: store ?? kept,
@@ -211,8 +212,12 @@ void main() {
             accessToken: ({bool force = false}) async => 'token',
             httpClient: http_testing.MockClient(server.handle),
             sleep: (_) async => waits++,
+            mailbox: mailbox,
           ),
         );
+
+    /// A shared mailbox, reached through the account's sign-in.
+    GraphTransport sharing() => keeping(mailbox: 'info@hadco.example');
 
     FolderRole roleOf(List<RemoteFolder> folders, String path) =>
         folders.firstWhere((f) => f.path == path).role;
@@ -292,13 +297,13 @@ void main() {
       expect(server.wellKnownAsked, hasLength(2));
     });
 
-    test('an Inbox the mailbox will not show is an answer, kept for the day',
+    test('an Inbox a shared mailbox will not show is an answer, kept',
         () async {
       // A shared mailbox may refuse a delegate its Inbox. That is an
       // answer: asked again at every listing, it was six requests one after
       // another every five minutes.
       server.statusInBatch['inbox'] = 403;
-      final t = keeping();
+      final t = sharing();
 
       final folders = await t.listFolders();
       await t.listFolders();
@@ -307,11 +312,108 @@ void main() {
       expect(roleOf(folders, 'Sent Items'), FolderRole.sent);
       expect(server.wellKnownAsked, hasLength(2),
           reason: 'the chain, then those it left unasked; not again after');
-      expect([for (final r in server.wellKnownAsked.last) r['id']],
+      final leftOver = server.wellKnownAsked.last;
+      expect([for (final r in leftOver) r['id']],
           ['drafts', 'sentitems', 'deleteditems', 'junkemail', 'archive']);
-      expect(server.wellKnownAsked.last.map((r) => r['dependsOn']),
-          everyElement(isNull),
-          reason: 'together, not one round each');
+      for (var i = 1; i < leftOver.length; i++) {
+        expect(leftOver[i]['dependsOn'], [leftOver[i - 1]['id']],
+            reason: 'in a chain too: unchained, five at once beside the walk');
+      }
+    });
+
+    test("on the account's own mailbox a refused Deleted Items is no answer",
+        () async {
+      // Every Exchange mailbox has one. Kept as missing for a day, every
+      // delete in that day was for good, with no Undo.
+      server.statusOnceInBatch['deleteditems'] = 404;
+      final t = keeping();
+
+      final first = await t.listFolders();
+      final next = await t.listFolders();
+
+      expect(roleOf(first, 'Deleted Items'), FolderRole.deleted);
+      expect(roleOf(next, 'Deleted Items'), FolderRole.deleted);
+      expect(waits, 1, reason: 'asked again, as a throttle is');
+    });
+
+    test('on the own mailbox, a kept folder refused on a refresh keeps its '
+        'role, that listing and the next', () async {
+      for (final (name, path) in [
+        ('deleteditems', 'Deleted Items'),
+        ('inbox', 'Inbox'),
+      ]) {
+        kept = MemoryWellKnownFolderStore();
+        now = DateTime.utc(2026, 11, 16, 9);
+        server.statusInBatch.clear();
+        final t = keeping();
+        await t.listFolders();
+        now = now.add(const Duration(days: 2));
+        server.statusInBatch[name] = 404;
+
+        expect(roleOf(await t.listFolders(), path), isNot(FolderRole.user),
+            reason: name);
+        expect(roleOf(await t.listFolders(), path), isNot(FolderRole.user),
+            reason: name);
+      }
+    });
+
+    test('on a shared mailbox, a kept folder refused now but still there '
+        'keeps its id', () async {
+      // A shared mailbox's refusal is an answer, but a folder it named
+      // yesterday and the walk still finds is more likely a passing one.
+      final t = sharing();
+      await t.listFolders();
+      now = now.add(const Duration(days: 2));
+      server.statusInBatch['deleteditems'] = 403;
+
+      final folders = await t.listFolders();
+
+      expect(roleOf(folders, 'Deleted Items'), FolderRole.deleted);
+      expect(kept.read('acct-1')!.ids['deleteditems'], 'f-del');
+    });
+
+    test('the batch itself throttled on a refresh is not waited out either',
+        () async {
+      final t = keeping();
+      await t.listFolders();
+      now = now.add(const Duration(days: 2));
+      server.throttleWellKnownBatch = 99;
+
+      final folders = await t.listFolders();
+
+      expect(roleOf(folders, 'Inbox'), FolderRole.inbox);
+      expect(waits, 0);
+    });
+
+    test('an answer days old waits out a throttle after all', () async {
+      // Not waiting is for a busy spell. One lasting days would otherwise
+      // leave the answer never checked.
+      final t = keeping();
+      await t.listFolders();
+      now = now.add(const Duration(days: 4));
+      server.throttledInBatch['inbox'] = 1;
+
+      await t.listFolders();
+
+      expect(waits, 1);
+      expect(kept.read('acct-1')!.askedAt, now);
+    });
+
+    test('a kept folder gone from the walk is asked about waiting', () async {
+      // The answer is known wrong, so a throttle is waited out for the new
+      // one rather than the wrong one used.
+      await kept.write(
+          'acct-1',
+          WellKnownFolders(
+              const {'inbox': 'f-inbox', 'archive': 'f-old-arch'}, now));
+      server
+        ..folder(id: 'f-arch', name: 'Archive', wellKnown: 'archive')
+        ..throttledInBatch['inbox'] = 1;
+
+      final folders = await keeping().listFolders();
+
+      expect(waits, 1);
+      expect(roleOf(folders, 'Archive'), FolderRole.archive);
     });
 
     test('a name left out of the reply is no answer, and asked again',
@@ -553,16 +655,23 @@ void main() {
     test('a folder missing part way along does not lose those after it',
         () async {
       // In a chain, a request that fails fails everything after it with a
-      // 424, unasked. Read as "no such folder", a mailbox with no Junk
-      // folder would have lost its Archive too.
+      // 424, unasked. Read as "no such folder", a shared mailbox that would
+      // not show its Junk folder would have lost its Archive too.
       server
         ..folder(id: 'f-inbox', name: 'Inbox', wellKnown: 'inbox')
-        ..folder(id: 'f-drafts', name: 'Drafts', wellKnown: 'drafts')
-        ..folder(id: 'f-sent', name: 'Sent Items', wellKnown: 'sentitems')
-        ..folder(id: 'f-del', name: 'Deleted Items', wellKnown: 'deleteditems')
-        ..folder(id: 'f-arch', name: 'Archive', wellKnown: 'archive');
+        ..folder(id: 'f-arch', name: 'Archive', wellKnown: 'archive')
+        ..statusInBatch['junkemail'] = 403;
+      final shared = GraphTransport(
+        accountId: 'acct-1',
+        idMap: ids,
+        api: GraphMailApi(
+          accessToken: ({bool force = false}) async => 'token',
+          httpClient: http_testing.MockClient(server.handle),
+          mailbox: 'info@hadco.example',
+        ),
+      );
 
-      final folders = await transport.listFolders();
+      final folders = await shared.listFolders();
 
       expect(folders.firstWhere((f) => f.path == 'Archive').role,
           FolderRole.archive);
@@ -4250,6 +4359,14 @@ class _FakeGraph {
   /// shared mailbox that will not show a delegate its Inbox answers 403.
   final Map<String, int> statusInBatch = {};
 
+  /// Names whose next lookup inside a batch is answered with this status,
+  /// once.
+  final Map<String, int> statusOnceInBatch = {};
+
+  /// Answer the next [throttleWellKnownBatch] batches asking which folder
+  /// is the Inbox with a 429 for the whole batch.
+  int throttleWellKnownBatch = 0;
+
   /// Names left out of a batch's reply altogether, and how many times.
   final Map<String, int> omittedInBatch = {};
 
@@ -4521,7 +4638,10 @@ class _FakeGraph {
       );
     }
 
-    final path = Uri.decodeComponent(request.url.path);
+    // A shared mailbox's paths name it where the account's own say /me;
+    // this server holds one mailbox and answers either.
+    final path = Uri.decodeComponent(request.url.path)
+        .replaceFirst(RegExp(r'/users/[^/]+/'), '/me/');
     final query = request.url.queryParameters;
 
     http.Response json(Object? body) => http.Response(
@@ -4564,6 +4684,19 @@ class _FakeGraph {
         wellKnownAsked.add([
           for (final r in requests) (r as Map).cast<String, Object?>(),
         ]);
+        if (throttleWellKnownBatch > 0) {
+          throttleWellKnownBatch--;
+          return http.Response(
+            jsonEncode({
+              'error': {'code': 'TooManyRequests', 'message': 'Slow down.'},
+            }),
+            429,
+            headers: const {
+              'content-type': 'application/json',
+              'retry-after': '1',
+            },
+          );
+        }
         if (refuseWellKnownBatch case final status?) {
           return http.Response(
             jsonEncode({
@@ -4593,6 +4726,14 @@ class _FakeGraph {
         } else if ((omittedInBatch[r['id']] ?? 0) > 0) {
           omittedInBatch[r['id']] = omittedInBatch[r['id']]! - 1;
           continue;
+        } else if (statusOnceInBatch.remove(r['id']) case final status?) {
+          response = {
+            'id': r['id'],
+            'status': status,
+            'body': {
+              'error': {'code': 'Forced'},
+            },
+          };
         } else if (statusInBatch[r['id']] case final status?) {
           response = {
             'id': r['id'],
@@ -4616,6 +4757,14 @@ class _FakeGraph {
             'id': r['id'],
             'status': 200,
             'body': {'id': wellKnown[r['id']]},
+          };
+        } else if (GraphMailApi.alwaysThere.contains(r['id'])) {
+          // Every Exchange mailbox has these, whether a test listed them
+          // or not: answered with a folder the walk does not find.
+          response = {
+            'id': r['id'],
+            'status': 200,
+            'body': {'id': 'unlisted-${r['id']}'},
           };
         } else if (knownNames.contains(r['id'])) {
           response = {'id': r['id'], 'status': 404, 'body': {}};
