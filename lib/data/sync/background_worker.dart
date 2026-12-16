@@ -20,6 +20,7 @@ import '../duet/duet_meetings.dart';
 import '../duet/duet_uploader.dart';
 import '../cache/mail_database.dart';
 import '../graph/graph_id_map.dart';
+import '../graph/well_known_folder_store.dart';
 import '../folder_list_store.dart';
 import '../imap/cached_imap_engine.dart';
 import '../mail_engine.dart';
@@ -375,6 +376,7 @@ Future<bool> _runWaitingChanges() async {
       credentialStore: SecureCredentialStore(),
       cache: DriftCacheStore(database),
       folderLists: PrefsFolderListStore(prefs),
+      wellKnownFolders: PrefsWellKnownFolderStore(prefs),
       graphIdMap: DriftGraphIdMap(database),
     );
     final sent = await engine.sendWaitingChanges();
@@ -409,6 +411,7 @@ Future<bool> _runWake() async {
       credentialStore: SecureCredentialStore(),
       cache: DriftCacheStore(database),
       folderLists: PrefsFolderListStore(prefs),
+      wellKnownFolders: PrefsWellKnownFolderStore(prefs),
       graphIdMap: DriftGraphIdMap(database),
       onChangesWaiting: _askForWaitingChanges,
     );
@@ -746,6 +749,7 @@ Future<bool> _runLive(Map<String, dynamic>? inputData) async {
       credentialStore: SecureCredentialStore(),
       cache: DriftCacheStore(database),
       folderLists: PrefsFolderListStore(prefs),
+      wellKnownFolders: PrefsWellKnownFolderStore(prefs),
       graphIdMap: DriftGraphIdMap(database),
       // Read again with the rest each pass: see prefs.reloadCache below.
       senderBlocks: () => SenderBlocks.fromJsonString(
@@ -989,6 +993,7 @@ Future<bool> _runOnePass() async {
       credentialStore: SecureCredentialStore(),
       cache: DriftCacheStore(database),
       folderLists: PrefsFolderListStore(prefs),
+      wellKnownFolders: PrefsWellKnownFolderStore(prefs),
       graphIdMap: DriftGraphIdMap(database),
       senderBlocks: () => SenderBlocks.fromJsonString(
         prefs.getString(UiStateKeys.senderBlocks),

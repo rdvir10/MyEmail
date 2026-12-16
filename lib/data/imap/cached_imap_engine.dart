@@ -55,6 +55,7 @@ import '../graph/graph_mail_api.dart';
 import '../graph/graph_profile_api.dart';
 import '../graph/graph_settings_api.dart';
 import '../graph/graph_transport.dart';
+import '../graph/well_known_folder_store.dart';
 import '../mailbox_settings/gmail_settings_api.dart';
 import '../mailbox_settings/server_settings.dart';
 import '../mail_engine.dart';
@@ -83,6 +84,7 @@ class CachedImapEngine
     required this.credentialStore,
     required this.cache,
     FolderListStore? folderLists,
+    WellKnownFolderStore? wellKnownFolders,
     OAuthTokenRepository? oauthTokens,
     this.graphIdMap,
     ContactSyncStore? contactSyncStore,
@@ -97,6 +99,7 @@ class CachedImapEngine
     this.onChangesWaiting,
     DateTime Function()? clock,
   })  : folderLists = folderLists ?? MemoryFolderListStore(),
+        wellKnownFolders = wellKnownFolders ?? MemoryWellKnownFolderStore(),
         contactSyncStore = contactSyncStore ?? MemoryContactSyncStore(),
         _injectedOAuthTokens = oauthTokens,
         _injectedTransportFactory = transportFactory,
@@ -106,6 +109,11 @@ class CachedImapEngine
   final CredentialStore credentialStore;
   final CacheStore cache;
   final FolderListStore folderLists;
+
+  /// Which folder is the Inbox and the rest on each Microsoft account, kept
+  /// between listings and between runs; see GraphTransport.listFolders. In
+  /// memory where none is given, as in most tests.
+  final WellKnownFolderStore wellKnownFolders;
 
   /// The blocked senders as they stand, read as each Inbox syncs: new mail
   /// from one of them goes to Junk as it arrives. Null where nothing is
@@ -242,6 +250,8 @@ class CachedImapEngine
       return GraphTransport(
         accountId: account.id,
         idMap: _graphIds,
+        wellKnownFolders: wellKnownFolders,
+        clock: _clock,
         api: GraphMailApi(
           accessToken: ({bool force = false}) =>
               _tokenFor(account, force: force),
@@ -681,6 +691,7 @@ class CachedImapEngine
     // same numbers to a different mailbox if this address were added again.
     await _graphIds.forgetAccount(accountId);
     await folderLists.delete(accountId);
+    await wellKnownFolders.delete(accountId);
     await accountStore.write([
       for (final a in accountStore.read())
         if (a.id != accountId) a,

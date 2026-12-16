@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:drift/native.dart';
 import 'package:enough_mail/enough_mail.dart' as em;
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart' as http_testing;
@@ -16,6 +17,7 @@ import 'package:myemail/data/credential_store.dart';
 import 'package:myemail/data/graph/graph_id_map.dart';
 import 'package:myemail/data/graph/graph_mail_api.dart';
 import 'package:myemail/data/graph/graph_transport.dart';
+import 'package:myemail/data/graph/well_known_folder_store.dart';
 import 'package:myemail/data/imap/cached_imap_engine.dart';
 import 'package:myemail/data/imap/imap_transport.dart';
 import 'package:myemail/data/mail_engine.dart';
@@ -189,6 +191,180 @@ void main() {
     });
   });
 
+  group('which folder is the Inbox, kept between listings', () {
+    // It was asked with every listing: every five-minute check, every send,
+    // in the app and in the background worker. On a work mailbox it was the
+    // request Microsoft throttled most (19 times in 45 minutes), and the
+    // answer almost never changes.
+    late MemoryWellKnownFolderStore kept;
+    late DateTime now;
+
+    GraphTransport keeping() => GraphTransport(
+          accountId: 'acct-1',
+          idMap: ids,
+          wellKnownFolders: kept,
+          clock: () => now,
+          api: GraphMailApi(
+            accessToken: ({bool force = false}) async => 'token',
+            httpClient: http_testing.MockClient(server.handle),
+            sleep: (_) async {},
+          ),
+        );
+
+    FolderRole roleOf(List<RemoteFolder> folders, String path) =>
+        folders.firstWhere((f) => f.path == path).role;
+
+    setUp(() {
+      kept = MemoryWellKnownFolderStore();
+      now = DateTime.utc(2026, 11, 16, 9);
+      server
+        ..everyFolderButArchive()
+        ..folder(id: 'f-work', name: 'Work');
+    });
+
+    test('is asked once, not at every listing', () async {
+      final t = keeping();
+
+      for (var i = 0; i < 3; i++) {
+        final folders = await t.listFolders();
+        expect(roleOf(folders, 'Inbox'), FolderRole.inbox);
+        expect(roleOf(folders, 'Junk Email'), FolderRole.junk);
+        expect(roleOf(folders, 'Work'), FolderRole.user);
+      }
+
+      expect(server.wellKnownAsked, hasLength(1));
+    });
+
+    test('and is shared by the engines the background worker builds afresh',
+        () async {
+      await keeping().listFolders();
+      final folders = await keeping().listFolders();
+
+      expect(roleOf(folders, 'Inbox'), FolderRole.inbox);
+      expect(server.wellKnownAsked, hasLength(1));
+    });
+
+    test('the folders are still walked every time', () async {
+      // The walk gives the counts and any new folder; only the question of
+      // which is the Inbox is spared.
+      final t = keeping();
+      await t.listFolders();
+      server.folder(id: 'f-new', name: 'New');
+
+      final folders = await t.listFolders();
+
+      expect(folders.map((f) => f.path), contains('New'));
+    });
+
+    test('is asked again when a folder it names has gone', () async {
+      // Deleted and made again, a folder has a new id. Kept, the old answer
+      // would list the new Inbox as an ordinary folder.
+      final t = keeping();
+      await t.listFolders();
+      server
+        ..reset()
+        ..everyFolderButArchive()
+        ..folder(id: 'f-inbox-2', name: 'Inbox', wellKnown: 'inbox');
+      server.folders.remove('f-inbox');
+
+      final folders = await t.listFolders();
+
+      expect(roleOf(folders, 'Inbox'), FolderRole.inbox);
+      expect(server.wellKnownAsked, hasLength(2));
+    });
+
+    test('is asked again a day on, and not before', () async {
+      // So an Archive made later is found within a day.
+      final t = keeping();
+      await t.listFolders();
+      server.folder(id: 'f-arch', name: 'Archive', wellKnown: 'archive');
+
+      now = now.add(const Duration(hours: 23));
+      expect(roleOf(await t.listFolders(), 'Archive'), FolderRole.user);
+      expect(server.wellKnownAsked, hasLength(1));
+
+      now = now.add(const Duration(hours: 2));
+      expect(roleOf(await t.listFolders(), 'Archive'), FolderRole.archive);
+      expect(server.wellKnownAsked, hasLength(2));
+    });
+
+    test('an answer kept with no Inbox in it is asked again', () async {
+      await kept.write(
+          'acct-1', WellKnownFolders(const {'sentitems': 'f-sent'}, now));
+
+      final folders = await keeping().listFolders();
+
+      expect(roleOf(folders, 'Inbox'), FolderRole.inbox);
+      expect(server.wellKnownAsked, hasLength(1));
+    });
+
+    test('Microsoft too busy to answer: the kept answer, not a failed sync',
+        () async {
+      final t = keeping();
+      await t.listFolders();
+      now = now.add(const Duration(days: 2));
+      server.throttledInBatch['inbox'] = 99;
+
+      final folders = await t.listFolders();
+
+      expect(roleOf(folders, 'Inbox'), FolderRole.inbox);
+      expect(roleOf(folders, 'Sent Items'), FolderRole.sent);
+      expect(kept.read('acct-1')!.askedAt, DateTime.utc(2026, 11, 16, 9),
+          reason: 'still old, so the next listing asks again');
+    });
+
+    test('with nothing kept, Microsoft too busy still fails the listing',
+        () async {
+      // A listing with no Inbox in it would be stored and read as the truth.
+      server.throttledInBatch['inbox'] = 99;
+
+      await expectLater(
+        keeping().listFolders(),
+        throwsA(isA<ServerUnreachable>()),
+      );
+      expect(kept.read('acct-1'), isNull);
+    });
+
+    test('says why it asked and how much it found, and nothing else',
+        () async {
+      final said = <String>[];
+      final before = debugPrint;
+      debugPrint = (String? message, {int? wrapWidth}) => said.add('$message');
+      addTearDown(() => debugPrint = before);
+
+      await keeping().listFolders();
+
+      final line = said.singleWhere((l) => l.contains('Inbox'));
+      expect(line, contains('none kept'));
+      expect(line, contains('5 of 6 found'));
+      expect(line, isNot(contains('f-')), reason: 'no folder ids');
+      expect(line, isNot(contains('Work')), reason: 'no folder names');
+    });
+
+    test('is forgotten when the account is removed', () async {
+      final engine = CachedImapEngine(
+        accountStore: MemoryAccountStore(),
+        credentialStore: MemoryCredentialStore(),
+        cache: MemoryCacheStore(),
+        wellKnownFolders: kept,
+        transportFactory: (_, _) => transport,
+      );
+      final account = await engine.addAccount(
+        displayName: 'Hadco',
+        emailAddress: 'ron@contoso.example',
+        provider: MailProvider.outlook,
+        secret: 'unused',
+      );
+      await kept.write(
+          account.id, WellKnownFolders(const {'inbox': 'f-inbox'}, now));
+
+      await engine.removeAccount(account.id);
+
+      expect(kept.read(account.id), isNull);
+      await engine.close();
+    });
+  });
+
   group('what Graph is asked for', () {
     test('every folder field exists in v1.0', () {
       // wellKnownName was in this list and exists only in the beta API.
@@ -244,11 +420,66 @@ void main() {
         () async {
       // Six at once is a burst, and a burst is what Graph throttles hardest.
       // Adding an account failed outright with a 429 before anything loaded.
-      server.folder(id: 'f-inbox', name: 'Inbox', wellKnown: 'inbox');
+      // Every folder Outlook makes but Archive, as in a real mailbox: one
+      // missing part way along the chain costs a second request (see
+      // below).
+      server.everyFolderButArchive();
 
       await transport.listFolders();
 
       expect(server.batches, 1);
+    });
+
+    test('the six are asked one after another, not side by side', () async {
+      // Microsoft runs the requests of an unordered batch four at a time,
+      // which fills the four it allows an app on one mailbox: the folder
+      // walk beside it made a fifth, and was turned away. This was the
+      // request Microsoft throttled most. Chained, they go one at a time.
+      server.everyFolderButArchive();
+
+      await transport.listFolders();
+
+      final asked = server.wellKnownAsked.single;
+      expect([for (final r in asked) r['id']], GraphMailApi.wellKnownNames);
+      expect(asked.first['dependsOn'], isNull);
+      for (var i = 1; i < asked.length; i++) {
+        expect(asked[i]['dependsOn'], [asked[i - 1]['id']],
+            reason: '${asked[i]['id']} waits for the one before it');
+      }
+      expect(asked.last['id'], 'archive',
+          reason: 'the one most often missing goes last, where its 404 '
+              'fails nothing behind it');
+    });
+
+    test('a folder missing part way along does not lose those after it',
+        () async {
+      // In a chain, a request that fails fails everything after it with a
+      // 424, unasked. Read as "no such folder", a mailbox with no Junk
+      // folder would have lost its Archive too.
+      server
+        ..folder(id: 'f-inbox', name: 'Inbox', wellKnown: 'inbox')
+        ..folder(id: 'f-drafts', name: 'Drafts', wellKnown: 'drafts')
+        ..folder(id: 'f-sent', name: 'Sent Items', wellKnown: 'sentitems')
+        ..folder(id: 'f-del', name: 'Deleted Items', wellKnown: 'deleteditems')
+        ..folder(id: 'f-arch', name: 'Archive', wellKnown: 'archive');
+
+      final folders = await transport.listFolders();
+
+      expect(folders.firstWhere((f) => f.path == 'Archive').role,
+          FolderRole.archive);
+      expect(server.wellKnownAsked, hasLength(2));
+      expect([for (final r in server.wellKnownAsked.last) r['id']],
+          ['archive'],
+          reason: 'only what the 424 left unasked, and not the 404 again');
+    });
+
+    test('a missing Archive at the end is a 404 and asked no more', () async {
+      server.everyFolderButArchive();
+
+      final folders = await transport.listFolders();
+
+      expect(server.wellKnownAsked, hasLength(1));
+      expect(folders.where((f) => f.role == FolderRole.archive), isEmpty);
     });
 
     test('a throttled lookup inside the batch does not demote the Inbox',
@@ -257,8 +488,7 @@ void main() {
       // batch itself with a 200. Read as "no such folder", the Inbox was
       // listed as an ordinary folder.
       server
-        ..folder(id: 'f-inbox', name: 'Inbox', wellKnown: 'inbox')
-        ..folder(id: 'f-trash', name: 'Deleted Items', wellKnown: 'deleteditems')
+        ..everyFolderButArchive()
         ..throttledInBatch['inbox'] = 1;
 
       final folders = await patientTransport.listFolders();
@@ -267,7 +497,8 @@ void main() {
           FolderRole.inbox);
       expect(folders.firstWhere((f) => f.path == 'Deleted Items').role,
           FolderRole.deleted);
-      expect(server.batches, 2, reason: 'only the throttled name again');
+      expect(server.batches, 2,
+          reason: 'the throttled name, and those chained behind it, once');
     });
 
     test('and one that stays throttled fails the listing instead', () async {
@@ -3825,6 +4056,9 @@ class _FakeGraph {
   /// carried, in order: moves, marks and deletes sent together.
   final List<int> batchSizes = [];
 
+  /// Every batch asking which folder is the Inbox and the rest, as sent.
+  final List<List<Map<String, Object?>>> wellKnownAsked = [];
+
   /// Called once each listing of a folder's messages has been read, with
   /// how many there have been: the moment to change the folder under a
   /// scan that is part way through.
@@ -3910,6 +4144,15 @@ class _FakeGraph {
     'unreadItemCount',
     'isHidden',
   };
+
+  /// The folders Outlook makes in every mailbox, Archive aside: plenty
+  /// have never had one.
+  void everyFolderButArchive() => this
+    ..folder(id: 'f-inbox', name: 'Inbox', wellKnown: 'inbox')
+    ..folder(id: 'f-drafts', name: 'Drafts', wellKnown: 'drafts')
+    ..folder(id: 'f-sent', name: 'Sent Items', wellKnown: 'sentitems')
+    ..folder(id: 'f-del', name: 'Deleted Items', wellKnown: 'deleteditems')
+    ..folder(id: 'f-junk', name: 'Junk Email', wellKnown: 'junkemail');
 
   void reset() {
     folders.clear();
@@ -4173,33 +4416,52 @@ class _FakeGraph {
       final requests = body['requests'] as List;
       if (!requests.any((r) => knownNames.contains((r as Map)['id']))) {
         batchSizes.add(requests.length);
+      } else {
+        wellKnownAsked.add([
+          for (final r in requests) (r as Map).cast<String, Object?>(),
+        ]);
       }
-      return json({
-        'responses': [
-          for (final r in requests)
-            if ((throttledInBatch[(r as Map)['id']] ?? 0) > 0 &&
-                (throttledInBatch[r['id']] = throttledInBatch[r['id']]! - 1) >=
-                    0)
-              {
-                'id': r['id'],
-                'status': 429,
-                'headers': {'Retry-After': '1'},
-                'body': {
-                  'error': {'code': 'ApplicationThrottled'},
-                },
-              }
-            else if (wellKnown.containsKey(r['id']))
-              {
-                'id': r['id'],
-                'status': 200,
-                'body': {'id': wellKnown[r['id']]},
-              }
-            else if (knownNames.contains(r['id']))
-              {'id': (r)['id'], 'status': 404, 'body': {}}
-            else
-              await _inBatch(r.cast<String, Object?>()),
-        ],
-      });
+      // In order, as Graph runs a chain: a request whose dependsOn names one
+      // that failed is not run, and answers 424 Failed Dependency.
+      final statuses = <Object?, int>{};
+      final responses = <Map<String, Object?>>[];
+      for (final r in requests.cast<Map>()) {
+        final dependsOn = r['dependsOn'];
+        final Map<String, Object?> response;
+        if (dependsOn is List &&
+            dependsOn.any((d) => (statuses[d] ?? 0) ~/ 100 != 2)) {
+          response = {
+            'id': r['id'],
+            'status': 424,
+            'body': {
+              'error': {'code': 'FailedDependency'},
+            },
+          };
+        } else if ((throttledInBatch[r['id']] ?? 0) > 0) {
+          throttledInBatch[r['id']] = throttledInBatch[r['id']]! - 1;
+          response = {
+            'id': r['id'],
+            'status': 429,
+            'headers': {'Retry-After': '1'},
+            'body': {
+              'error': {'code': 'ApplicationThrottled'},
+            },
+          };
+        } else if (wellKnown.containsKey(r['id'])) {
+          response = {
+            'id': r['id'],
+            'status': 200,
+            'body': {'id': wellKnown[r['id']]},
+          };
+        } else if (knownNames.contains(r['id'])) {
+          response = {'id': r['id'], 'status': 404, 'body': {}};
+        } else {
+          response = await _inBatch(r.cast<String, Object?>());
+        }
+        statuses[r['id']] = response['status'] as int;
+        responses.add(response);
+      }
+      return json({'responses': responses});
     }
 
     // Addressing a folder by its well-known name rather than its id, which is

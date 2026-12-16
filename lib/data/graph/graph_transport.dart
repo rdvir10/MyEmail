@@ -16,6 +16,7 @@ import '../mail_engine.dart';
 import 'filed_message.dart';
 import 'graph_id_map.dart';
 import 'graph_mail_api.dart';
+import 'well_known_folder_store.dart';
 
 /// The app's mail transport, over Microsoft Graph.
 ///
@@ -47,12 +48,33 @@ class GraphTransport implements ImapTransport, LooksOnce {
     required this.accountId,
     required this.api,
     required this.idMap,
+    WellKnownFolderStore? wellKnownFolders,
+    DateTime Function()? clock,
     this.maxMimeBytes = GraphMailApi.maxPostedMimeBytes,
-  });
+  })  : wellKnownFolders = wellKnownFolders ?? MemoryWellKnownFolderStore(),
+        _clock = clock ?? DateTime.now;
 
   final String accountId;
   final GraphMailApi api;
   final GraphIdMap idMap;
+
+  /// Which folder is the Inbox and the rest, as last asked; see
+  /// [listFolders]. In memory unless the app passes the one it keeps.
+  final WellKnownFolderStore wellKnownFolders;
+
+  final DateTime Function() _clock;
+
+  /// How long the answer to which folder is the Inbox is used before
+  /// Microsoft is asked again.
+  ///
+  /// A day. The folders it names do not change in the ordinary run of
+  /// things, and one that is deleted and made again is noticed at the very
+  /// next listing whatever this says (see [listFolders]). What a day is for
+  /// is a folder that was not there when asked and is now: an Archive or a
+  /// Junk folder made later, which until then lists as an ordinary folder,
+  /// still there and usable. Asking once a day is nothing against the
+  /// hundreds of listings a day the five-minute checks make.
+  static const wellKnownKeptFor = Duration(days: 1);
 
   /// The largest message put in a folder in one request; see
   /// [appendMessage]. Lowered by tests, for the reason GraphSender gives
@@ -78,21 +100,98 @@ class GraphTransport implements ImapTransport, LooksOnce {
 
   @override
   Future<List<RemoteFolder>> listFolders() async {
-    // Both at once: the listing, and the answer to which of them is the Inbox.
+    // The folders are walked every time: that gives the counts, and folders
+    // made, renamed or moved. Which of them is the Inbox and the rest is
+    // kept from the last time Microsoft was asked, and asked again only
+    // when nothing is kept, the answer is a day old, or a folder it names
+    // is no longer there. It was asked with every listing, which on a work
+    // mailbox was the request Microsoft turned away most.
+    final kept = wellKnownFolders.read(accountId);
+    final now = _clock();
+    final age = kept == null ? null : now.difference(kept.askedAt);
+    // An answer with no Inbox in it is no answer: every mailbox has one,
+    // and a listing without it goes without notifications and the unified
+    // Inbox.
+    var why = kept == null || !kept.ids.containsKey('inbox')
+        ? 'none kept'
+        : age!.isNegative || age > wellKnownKeptFor
+            ? 'a day old'
+            : null;
+
+    // Where the answer is already known to be needed, both at once: the
+    // listing, and the answer to which of them is the Inbox. The lookup is
+    // one request after another on Microsoft's side (see
+    // GraphMailApi.wellKnownFolderIds), so the two together are two
+    // requests on the mailbox, not seven.
     //
     // Started together but awaited one at a time, rather than with the record
     // form of wait. That wraps any failure in a ParallelWaitError, which would
     // replace the message this app wrote for the person — "sign in again", or
     // whatever Graph actually said — with wrapper text naming neither.
     final foldersRequest = api.listFolders();
-    final wellKnownRequest = api.wellKnownFolderIds();
+    var wellKnownRequest = why == null ? null : api.wellKnownFolderIds();
     // Registers a handler, so if the listing throws first and this one is
     // never awaited, its failure is not an unhandled asynchronous error.
     // Awaiting it below still surfaces the original.
-    unawaited(wellKnownRequest.catchError((_) => <String, String>{}));
+    if (wellKnownRequest != null) {
+      unawaited(wellKnownRequest.catchError((_) => <String, String>{}));
+    }
 
     final folders = await foldersRequest;
-    final wellKnown = await wellKnownRequest;
+    final walked = {for (final f in folders) f.id};
+
+    // A folder the kept answer names that the walk did not find: deleted and
+    // made again under a new id, or the kept answer is simply wrong. Asked
+    // now, after the walk, since only the walk could tell.
+    if (wellKnownRequest == null &&
+        kept!.ids.values.any((id) => !walked.contains(id))) {
+      why = 'a kept folder is gone';
+      wellKnownRequest = api.wellKnownFolderIds();
+    }
+
+    Map<String, String> wellKnown;
+    if (wellKnownRequest == null) {
+      wellKnown = kept!.ids;
+    } else {
+      try {
+        final asked = await wellKnownRequest;
+        // Only what the walk found is kept. A name answered with a folder
+        // the walk does not list (a hidden one) could never be matched to a
+        // folder, and kept, it would read as "gone" at every listing and be
+        // asked about every time.
+        wellKnown = {
+          for (final MapEntry(:key, :value) in asked.entries)
+            if (walked.contains(value)) key: value,
+        };
+        debugPrint('[myemail] asked Microsoft which folders are the Inbox '
+            'and the rest ($why): ${wellKnown.length} of '
+            '${GraphMailApi.wellKnownNames.length} found');
+        try {
+          await wellKnownFolders.write(
+              accountId, WellKnownFolders(wellKnown, now));
+        } catch (e) {
+          // Not kept is only asked again next time; the listing has its
+          // answer either way.
+          debugPrint('[myemail] could not keep which folder is the Inbox: '
+              '${e.runtimeType}');
+        }
+      } on Exception catch (e) {
+        // Busy, out of reach or timed out, with an answer from before: that
+        // answer, as far as the walk still finds its folders, rather than a
+        // failed sync. A refusal still surfaces, and so does any failure
+        // with no Inbox kept, as a listing with no Inbox in it would be
+        // stored and read as the truth.
+        final before = {
+          for (final MapEntry(:key, :value) in kept?.ids.entries ??
+                  const <MapEntry<String, String>>[])
+            if (walked.contains(value)) key: value,
+        };
+        if (!before.containsKey('inbox') || !serverOutOfReach(e)) rethrow;
+        debugPrint('[myemail] could not ask Microsoft which folder is the '
+            'Inbox ($why); using the answer kept from before');
+        wellKnown = before;
+      }
+    }
     final roles = {
       for (final entry in wellKnown.entries) entry.value: entry.key,
     };

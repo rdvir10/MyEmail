@@ -276,25 +276,34 @@ class GraphMailApi {
 
   /// Which folder id is the Inbox, the Sent folder, and so on.
   ///
-  /// One request per name, run together. That is a handful of extra round
-  /// trips per folder listing, and it is the supported way: v1.0 has no
-  /// property saying what a folder is for, but it will resolve these names to
-  /// the right folder in any mailbox, in any language.
+  /// One request per name, sent together in one `$batch`. That is the
+  /// supported way: v1.0 has no property saying what a folder is for, but
+  /// it will resolve these names to the right folder in any mailbox, in any
+  /// language. GraphTransport keeps the answer, and asks this rarely.
   ///
   /// A name the mailbox does not have simply does not appear. Archive is the
   /// common case — plenty of mailboxes have never had one.
   Future<Map<String, String>> wellKnownFolderIds() async {
     final found = <String, String>{};
     var asking = wellKnownNames;
-    for (var attempt = 0;; attempt++) {
+    for (var throttled = 0;;) {
       // One request, not one per name. Six at once was a burst, and a burst
       // is what Graph throttles hardest — adding an account could fail
       // outright with a 429 before anything had loaded.
+      //
+      // And each after the one before (dependsOn), not side by side.
+      // Microsoft allows an app four requests at once on one mailbox, and
+      // runs the requests of an unordered batch four at a time: the batch
+      // alone filled the mailbox, and the folder walk started beside it, or
+      // anything else under way, made a fifth, which was turned away. This
+      // was the request Microsoft throttled most. In a chain the batch is
+      // one request on the mailbox at a time.
       final json = await _post(Uri.parse('$base/\$batch'), {
         'requests': [
-          for (final name in asking)
+          for (final (i, name) in asking.indexed)
             {
               'id': name,
+              if (i > 0) 'dependsOn': [asking[i - 1]],
               'method': 'GET',
               'url': '/$_me/mailFolders/$name?\$select=id',
             },
@@ -308,13 +317,23 @@ class GraphMailApi {
       // folder", a throttled Inbox was listed as an ordinary folder, and the
       // account went without notifications, the unified Inbox and Undo
       // until a later listing happened to get through.
-      final again = <String>[];
-      var wait = Duration.zero;
+      //
+      // A 424 is no answer either: in a chain, everything after a request
+      // that failed fails with it, unasked. After a 404 those are asked
+      // again straight away, the 404 itself not again; Archive goes last,
+      // being the one most often missing. After a 429 they wait with it.
       final responses = json['responses'];
-      for (final entry in responses is List ? responses : const []) {
-        if (entry is! Map) continue;
-        final name = entry['id'];
-        if (name is! String) continue;
+      final byName = {
+        for (final entry in responses is List ? responses : const [])
+          if (entry is Map && entry['id'] is String)
+            entry['id'] as String: entry,
+      };
+      final again = <String>[];
+      var busy = false;
+      var wait = Duration.zero;
+      for (final name in asking) {
+        final entry = byName[name];
+        if (entry == null) continue;
         final status = entry['status'];
         if (status == 200) {
           final body = entry['body'];
@@ -322,20 +341,35 @@ class GraphMailApi {
           if (id is String && id.isNotEmpty) found[name] = id;
         } else if (status == 429 || (status is int && status >= 500)) {
           again.add(name);
+          busy = true;
           final asked = _innerRetryAfter(entry['headers']);
           if (asked > wait) wait = asked;
+        } else if (status == 424) {
+          again.add(name);
         }
       }
       if (again.isEmpty) return found;
-      if (attempt >= maxThrottleRetries || wait > maxThrottleWait) {
-        // Busy, which passes: not a refusal. A change kept for later is
-        // tried again for this, not given up on.
+      if (busy) {
+        if (throttled >= maxThrottleRetries || wait > maxThrottleWait) {
+          // Busy, which passes: not a refusal. A change kept for later is
+          // tried again for this, not given up on.
+          throw const GraphUnavailable(
+            'Microsoft is busy and would not say which folder is the Inbox. '
+            'Try again shortly.',
+          );
+        }
+        throttled++;
+        await _waitOut(wait, 'which folders are the Inbox and the rest');
+      } else if (again.length >= asking.length) {
+        // Nothing answered and nothing busy. The first of a chain depends
+        // on nothing and always has an answer of its own, so this is
+        // Microsoft not keeping to its rules, and asking the same again
+        // would go round for ever.
         throw const GraphUnavailable(
-          'Microsoft is busy and would not say which folder is the Inbox. '
+          'Microsoft would not say which folder is the Inbox. '
           'Try again shortly.',
         );
       }
-      await _waitOut(wait, 'which folders are the Inbox and the rest');
       asking = again;
     }
   }

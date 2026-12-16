@@ -11,6 +11,7 @@ import 'data/recent_log.dart';
 import 'data/account_store.dart';
 import 'data/cache/mail_database.dart';
 import 'data/graph/graph_id_map.dart';
+import 'data/graph/well_known_folder_store.dart';
 import 'data/folder_list_store.dart';
 import 'data/imap/cached_imap_engine.dart';
 import 'data/mail_engine.dart';
@@ -123,6 +124,7 @@ Future<void> main() async {
           // This device's own id, for the claim that says it syncs.
           contactSyncDeviceId: () => ContactSync.deviceIdIn(uiStateStore),
           folderLists: PrefsFolderListStore(prefs),
+          wellKnownFolders: PrefsWellKnownFolderStore(prefs),
           // Mail read, filed or deleted here takes its notification with it.
           onMessagesHandled: (handled) => unawaited(notifier.withdraw(handled)),
           // A change the server could not be reached for, sent when there

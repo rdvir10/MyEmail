@@ -12,6 +12,7 @@ import '../account_store.dart';
 import '../cache/mail_database.dart';
 import '../folder_list_store.dart';
 import '../graph/graph_id_map.dart';
+import '../graph/well_known_folder_store.dart';
 import '../imap/cached_imap_engine.dart';
 import '../secure_credential_store.dart';
 import '../sync/background_worker.dart';
@@ -320,6 +321,7 @@ Future<(NotificationActions, Future<void> Function())> _openActions() async {
     credentialStore: SecureCredentialStore(),
     cache: DriftCacheStore(database),
     folderLists: PrefsFolderListStore(prefs),
+    wellKnownFolders: PrefsWellKnownFolderStore(prefs),
     graphIdMap: DriftGraphIdMap(database),
     // A Delete pressed with no signal is kept for later by the engine, and
     // the press is done: this sends the delete when there is a network.

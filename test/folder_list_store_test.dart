@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:myemail/data/folder_list_store.dart';
+import 'package:myemail/data/graph/well_known_folder_store.dart';
 import 'package:myemail/data/imap/imap_transport.dart';
 import 'package:myemail/domain/folder_role.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -82,6 +83,44 @@ void main() {
     test('text that is not JSON', () async {
       await stored('not json');
       expect(store.read('acct'), isNull);
+    });
+  });
+
+  group('which folder is the Inbox on a Microsoft account', () {
+    // Kept in preferences so the background worker, which builds its engine
+    // afresh on every run, does not ask Microsoft every time.
+    late PrefsWellKnownFolderStore known;
+
+    setUp(() => known = PrefsWellKnownFolderStore(prefs));
+
+    test('comes back as written, and when it was asked', () async {
+      final at = DateTime.utc(2026, 11, 16, 9, 30);
+      await known.write('acct',
+          WellKnownFolders(const {'inbox': 'AAMk=', 'sentitems': 'AQMk/'}, at));
+
+      // Read through a second store over the same file, as the worker does.
+      final again = await SharedPreferencesWithCache.create(
+        cacheOptions: const SharedPreferencesWithCacheOptions(),
+      );
+      final back = PrefsWellKnownFolderStore(again).read('acct')!;
+
+      expect(back.ids, {'inbox': 'AAMk=', 'sentitems': 'AQMk/'});
+      expect(back.askedAt, at);
+    });
+
+    test('nothing stored, or nothing readable, reads as nothing', () async {
+      expect(known.read('acct'), isNull);
+      for (final raw in ['not json', '[]', '{"ids":{"inbox":1}}', '{}']) {
+        await prefs.setString('graph.wellKnown.v1.acct', raw);
+        expect(known.read('acct'), isNull, reason: raw);
+      }
+    });
+
+    test('is gone once deleted', () async {
+      await known.write(
+          'acct', WellKnownFolders(const {'inbox': 'x'}, DateTime.utc(2026)));
+      await known.delete('acct');
+      expect(known.read('acct'), isNull);
     });
   });
 }
