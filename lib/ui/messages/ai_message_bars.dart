@@ -5,25 +5,16 @@ import '../../data/ai/on_device_ai.dart';
 import '../../domain/draft.dart' show ComposeKind;
 import '../../domain/error_report.dart' show ReadableError;
 import '../../domain/mail_message.dart';
+import '../../domain/own_words.dart';
 import '../../state/ai_providers.dart';
 import '../../state/providers.dart';
 import '../compose/open_compose.dart';
 
 /// The words of [body] worth the AI's reading: the message's own, without
-/// the history quoted under a reply.
-String ownWordsOf(MailBody body) {
-  final lines = <String>[];
-  for (final line in body.text.split('\n')) {
-    final t = line.trimRight();
-    // Where the quote starts: Outlook's "From:" block or Gmail's "On ...
-    // wrote:" line, and quoted lines.
-    if (RegExp(r'^\s*(From|מאת):\s').hasMatch(t) && lines.isNotEmpty) break;
-    if (RegExp(r'^On .{6,} wrote:$').hasMatch(t.trim())) break;
-    if (t.trimLeft().startsWith('>')) continue;
-    lines.add(t);
-  }
-  return lines.join('\n').trim();
-}
+/// the history quoted under a reply. The car is read the same ones; see
+/// [ownWords].
+String ownWordsOf(MailBody body) =>
+    ownWords(text: body.text, html: body.html).text;
 
 /// The summary above a long message: Outlook's Summary by Copilot, made on
 /// the phone. Offered where the phone's AI summarises (the Pixel 9 Pro),
