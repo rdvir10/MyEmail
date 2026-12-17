@@ -1,4 +1,4 @@
-# flutter_local_notifications 22.3.1, with two changes
+# flutter_local_notifications 22.3.1, with four changes
 
 Copied from pub.dev (without `example/` and `test/`) and used through
 `dependency_overrides` in the app's `pubspec.yaml`.
@@ -32,6 +32,28 @@ older row deleted the newer message (found on 2026-09-28, when the buttons
 first worked). The receiver has no intent filter, so the data changes
 nothing about delivery.
 
+**The third change:** `carConnected` and `isCarConnected`, and the
+`myemailCarConnected` case in `onMethodCall` that calls them. The Dart side
+asks on the plugin's own channel (`AndroidMailNotifier.inCar`) whether
+Android Auto has the phone on a car's screen, in whichever isolate is
+posting new mail: the plugin is the one piece of Android code that is in
+all of them. It asks Android Auto the way androidx.car.app's CarConnection
+does, without the library: a query to `content://androidx.car.app.connection`
+for `CarConnectionState`, which is 0 when not connected. The app's manifest
+names that address under `<queries>`; without it Android 11 and later hide
+it and the answer is always no.
+
+**Why:** new mail is posted as a conversation (MessagingStyle, with a reply
+and an unseen mark-as-read action), the one form Android Auto shows and
+reads out, only while the phone is in a car. Everywhere else it keeps the
+form it always had, which shows more of a message and looks as Ron knows
+it (asked for on 2026-12-17).
+
+**The fourth change:** `isForTheCar`, asked in `preferSmallIcon`, which now
+takes the notification's details too. A conversation keeps its large icon
+on every phone: Android Auto shows it as the conversation's picture, and it
+is the one place on the car's screen that the account's colour can be.
+
 **The app's side:** the plugin's manifest does not declare
 `ActionBroadcastReceiver`, which every button is a broadcast to. The app's
 own manifest must (`android/app/src/main/AndroidManifest.xml`); until
@@ -39,6 +61,6 @@ own manifest must (`android/app/src/main/AndroidManifest.xml`); until
 `test/notification_receiver_manifest_test.dart` checks it.
 
 **Upgrading the plugin:** copy the new version from the pub cache over this
-folder (again without `example/` and `test/`), put both methods and their calls
-back, and run `flutter test test/notification_plugin_patch_test.dart`,
-which fails while either is missing.
+folder (again without `example/` and `test/`), put all of these methods and
+their calls back, and run `flutter test test/notification_plugin_patch_test.dart`,
+which fails while any is missing.

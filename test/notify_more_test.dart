@@ -319,6 +319,42 @@ void main() {
       return c;
     }
 
+    testWidgets('In the car: reading new mail there is a switch, and whom '
+        'its reply goes to a choice under it', (tester) async {
+      await pump(tester, const NotificationsScreen());
+      final car = find.byKey(const ValueKey('notify-car'));
+      await tester.scrollUntilVisible(
+        find.byKey(const ValueKey('car-reply-everyone')),
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      expect(find.text('Read new mail in the car (Android Auto)'),
+          findsOneWidget);
+      expect(tester.widget<SwitchListTile>(car).value, isTrue,
+          reason: 'on from the start');
+      expect(find.text('In the car, a reply goes to'), findsOneWidget);
+      expect(find.text('The sender'), findsOneWidget);
+      expect(find.text('Everyone'), findsOneWidget);
+      expect((await state.readPrefs()).carReplyAll, isFalse);
+
+      await tester.tap(find.byKey(const ValueKey('car-reply-everyone')));
+      await tester.pumpAndSettle();
+      expect((await state.readPrefs()).carReplyAll, isTrue);
+      await tester.tap(find.byKey(const ValueKey('car-reply-sender')));
+      await tester.pumpAndSettle();
+      expect((await state.readPrefs()).carReplyAll, isFalse);
+
+      // Off, there is no reply to choose for.
+      await tester.tap(car);
+      await tester.pumpAndSettle();
+      expect((await state.readPrefs()).car, isFalse);
+      expect(find.text('In the car, a reply goes to'), findsNothing);
+      expect(find.byKey(const ValueKey('car-reply-everyone')), findsNothing);
+      await tester.tap(car);
+      await tester.pumpAndSettle();
+      expect((await state.readPrefs()).car, isTrue);
+    });
+
     testWidgets('an account opens its own page: Do Not Disturb, VIPs only, '
         'and folders', (tester) async {
       final c = await pump(tester, const NotificationsScreen());

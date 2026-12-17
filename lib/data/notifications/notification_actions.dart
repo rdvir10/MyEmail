@@ -52,6 +52,11 @@ class NotificationActions {
   static const replyAllId = 'mailtree.reply-all';
   static const deleteId = 'mailtree.delete';
 
+  /// Mark as read, which only the car presses: Android Auto, once it has
+  /// read a message out or the message is tapped on the car's screen. The
+  /// phone's notification carries it unseen (see `newMailActions`).
+  static const readId = 'mailtree.read';
+
   /// An invitation's. Since 3.9.0 they bring the app forward, which opens
   /// the invitation and asks how the answer goes, as its card's own
   /// buttons do (see [answering]). One on a notification posted before
@@ -107,6 +112,7 @@ class NotificationActions {
       actionId == replyId ||
       actionId == replyAllId ||
       actionId == deleteId ||
+      actionId == readId ||
       actionId == acceptId ||
       actionId == declineId ||
       actionId == lateId;
@@ -131,6 +137,7 @@ class NotificationActions {
   }) async =>
       switch (actionId) {
         deleteId => _delete(messageId),
+        readId => _markRead(messageId),
         replyId => _reply(messageId, typed,
             all: false, sendStarted: sendStarted, beforeSend: beforeSend),
         replyAllId => _reply(messageId, typed,
@@ -228,6 +235,22 @@ class NotificationActions {
       return ActionOutcome.offline;
     } catch (_) {
       return ActionOutcome.failed;
+    }
+  }
+
+  /// [messageId] read, as hearing it in the car leaves it. Where the server
+  /// is out of reach the engine keeps the mark for later, as it does one
+  /// made in the app, and the press is done.
+  Future<ActionOutcome> _markRead(String messageId) async {
+    try {
+      await engine.setRead(messageId, true);
+      return ActionOutcome.markedRead;
+    } on ConnectionFailed {
+      return ActionOutcome.offline;
+    } catch (_) {
+      // Nobody pressed anything they can see, and the message is in the
+      // Inbox, unread, to say so: nothing is reported.
+      return ActionOutcome.notMarkedRead;
     }
   }
 
@@ -350,6 +373,13 @@ class NotificationActions {
 enum ActionOutcome {
   sent,
   deleted,
+
+  /// Heard in the car, and marked read.
+  markedRead,
+
+  /// The mark did not take. Tried again like a failed Delete, and then
+  /// let go without a word: the message stays unread in the Inbox.
+  notMarkedRead,
   savedAsDraft,
 
   /// The input came back empty, so there is nothing to send and nothing to
@@ -394,7 +424,11 @@ enum ActionOutcome {
   unknown;
 
   /// Whether the press should go back in the queue rather than be dropped.
-  bool get worthRetrying => this == failed || this == offline || this == notKept;
+  bool get worthRetrying =>
+      this == failed ||
+      this == offline ||
+      this == notKept ||
+      this == notMarkedRead;
 
   /// Whether the report has to carry what was typed, because it is kept
   /// nowhere else: the reply neither went for certain nor was saved.
@@ -408,6 +442,8 @@ enum ActionOutcome {
   String? get message => switch (this) {
         sent => null,
         deleted => null,
+        markedRead => null,
+        notMarkedRead => null,
         nothingTyped => null,
         unknown => null,
         savedAsDraft => 'Your reply could not be sent. It is in Drafts.',

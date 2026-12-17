@@ -4,6 +4,50 @@ import '../../domain/account.dart';
 import '../../domain/mail_folder.dart';
 import '../../domain/mail_message.dart';
 import '../../domain/meeting_alerts.dart' show DayReminder, MeetingReminder;
+import '../../domain/own_words.dart';
+
+/// A message as the car is given it: what Android Auto shows and reads out
+/// in place of the phone's subject and preview. See [MailNotification.car].
+@immutable
+class CarForm {
+  const CarForm({
+    required this.from,
+    required this.parts,
+    this.replyAll = false,
+  });
+
+  /// Who it is from, and the account it came to: "Dana Levi to Hadco".
+  /// Android Auto shows and says one name for a message, the sender's, so
+  /// the account is said in it.
+  final String from;
+
+  /// What is read out, in order: the subject and the message's own words,
+  /// in parts short enough that Android cuts none (see [wordsForCar]).
+  final List<String> parts;
+
+  /// Whether the one reply Android Auto offers goes to everyone on the
+  /// message, not the sender alone: Settings, Notifications, In the car.
+  final bool replyAll;
+
+  /// [message] for the car, to [account]: its own words from [body], or
+  /// from its preview where the body could not be had.
+  factory CarForm.forMessage(
+    MailMessage message,
+    Account account, {
+    MailBody? body,
+    bool replyAll = false,
+  }) =>
+      CarForm(
+        from: '${message.from.display} to ${account.displayName}',
+        parts: wordsForCar(
+          subject: message.subject,
+          text: body?.text,
+          html: body?.html,
+          preview: message.preview,
+        ),
+        replyAll: replyAll,
+      );
+}
 
 /// One notification, already reduced to what a notification can show.
 @immutable
@@ -17,6 +61,7 @@ class MailNotification {
     this.invitation = false,
     bool meeting = false,
     this.silent = false,
+    this.car,
   }) : meeting = meeting || invitation;
 
   /// Stable for a given message. Android knows a notification by this and
@@ -48,6 +93,12 @@ class MailNotification {
   /// quiet in meetings (calendar idea #70).
   final bool silent;
 
+  /// What Android Auto is given of it, while the phone is on a car's
+  /// screen: with it the notification is a conversation Android Auto shows,
+  /// reads out and takes an answer to. Null anywhere else, and the
+  /// notification is as it always was.
+  final CarForm? car;
+
   /// Android notification ids are 32-bit signed and there is no id registry to
   /// allocate from, so the message id is hashed into that space. Each row is
   /// posted with the message id as its tag as well, so two messages whose ids
@@ -60,6 +111,7 @@ class MailNotification {
     MailMessage message, {
     bool invitation = false,
     bool silent = false,
+    CarForm? car,
   }) {
     final subject = message.subject.trim();
     final preview = message.preview.trim();
@@ -75,6 +127,7 @@ class MailNotification {
       invitation: invitation,
       meeting: message.isMeeting,
       silent: silent,
+      car: car,
     );
   }
 }
@@ -94,6 +147,10 @@ abstract class MailNotifier {
   /// them off in Android settings has overruled the in-app switch, and the
   /// settings screen has to say so rather than claim the feature is on.
   Future<bool> isPermitted();
+
+  /// Whether Android Auto has the phone on a car's screen now. False where
+  /// it cannot be told. Never throws.
+  Future<bool> inCar();
 
   /// Post one batch: the messages, plus a summary row that groups them under
   /// the account they arrived in.
@@ -217,6 +274,18 @@ class FakeMailNotifier implements MailNotifier {
 
   @override
   Future<bool> isPermitted() async => permitted;
+
+  /// Whether the phone is taken to be in a car. Set by a test.
+  bool car = false;
+
+  /// How many times it was asked.
+  int carAsked = 0;
+
+  @override
+  Future<bool> inCar() async {
+    carAsked++;
+    return car;
+  }
 
   @override
   Future<void> showNewMail({

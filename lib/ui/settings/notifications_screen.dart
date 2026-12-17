@@ -115,6 +115,50 @@ class NotificationsScreen extends ConsumerWidget {
                   MaterialPageRoute<void>(builder: (_) => const VipsScreen()),
                 ),
               ),
+              const Divider(height: 1),
+              _Heading('In the car', theme: theme),
+              SwitchListTile(
+                key: const ValueKey('notify-car'),
+                title: const Text('Read new mail in the car (Android Auto)'),
+                subtitle: const Text(
+                  "While Android Auto is connected, new mail comes up on the "
+                  "car's screen and can be read out and answered by voice. "
+                  'Only the new message is read, not the earlier ones under '
+                  'it.',
+                ),
+                isThreeLine: true,
+                value: prefs.car,
+                onChanged: (on) =>
+                    ref.read(syncSettingsProvider.notifier).setCar(on),
+              ),
+              // Android Auto offers one reply, so which one is chosen here;
+              // the phone's own notification keeps Reply and Reply all.
+              if (prefs.car) ...[
+                const ListTile(
+                  dense: true,
+                  title: Text('In the car, a reply goes to'),
+                ),
+                RadioGroup<bool>(
+                  groupValue: prefs.carReplyAll,
+                  onChanged: (everyone) => ref
+                      .read(syncSettingsProvider.notifier)
+                      .setCarReplyAll(everyone ?? false),
+                  child: const Column(
+                    children: [
+                      RadioListTile<bool>(
+                        key: ValueKey('car-reply-sender'),
+                        value: false,
+                        title: Text('The sender'),
+                      ),
+                      RadioListTile<bool>(
+                        key: ValueKey('car-reply-everyone'),
+                        value: true,
+                        title: Text('Everyone'),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 20, 16, 32),
                 child: Text(

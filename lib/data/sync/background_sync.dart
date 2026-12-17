@@ -38,6 +38,7 @@ class BackgroundSync {
     this.inMeeting,
     this.replyFiling,
     this.filingWithin = const Duration(seconds: 20),
+    this.carReadWithin = const Duration(seconds: 8),
     DateTime Function()? clock,
   }) : _clock = clock ?? DateTime.now;
 
@@ -60,6 +61,12 @@ class BackgroundSync {
   /// whether a reply goes, all of it together: past it the rest stay, and
   /// are announced. The Inbox's other new mail is announced before.
   final Duration filingWithin;
+
+  /// How long one batch of new mail may spend having its messages read
+  /// whole for the car, all of them together (see [_forCar]): past it the
+  /// rest go up with the few words the list has. New mail is never kept
+  /// back longer than this for it, and only while the phone is in a car.
+  final Duration carReadWithin;
 
   /// How many of the newest messages one pass looks at. Larger than any
   /// plausible fifteen minutes of mail, small enough to be cheap on a phone
@@ -231,12 +238,15 @@ class BackgroundSync {
         ];
         if (folder == null || said.isEmpty) continue;
         final silently = inMeetingNow && rules.quietInMeetings(account.id);
+        final chosen = said.take(maxPerFolder).toList();
+        final car = await _forCar(rules, account, chosen);
         final batch = [
-          for (final m in said.take(maxPerFolder))
+          for (final m in chosen)
             MailNotification.forMessage(
               m,
               invitation: (await _invite(m))?.isRequest ?? false,
               silent: silently,
+              car: car[m.id],
             ),
         ];
         await _makeRoom(account, batch);
@@ -288,6 +298,7 @@ class BackgroundSync {
         announce: announce,
         silently: silently,
         meetingMail: meetingMail,
+        prefs: prefs,
         keep: (m) => prefs.announcesFrom(account.id, m.from.email),
         filing: folder.role == FolderRole.inbox && deletedItems != null
             ? (to: deletedItems, as: filing)
@@ -310,6 +321,7 @@ class BackgroundSync {
     required bool announce,
     required Set<String> meetingMail,
     bool silently = false,
+    SyncPrefs prefs = const SyncPrefs(),
     bool Function(MailMessage message)? keep,
     ({MailFolder to, ReplyFiling as})? filing,
   }) async {
@@ -385,6 +397,7 @@ class BackgroundSync {
             folder,
             ordinary,
             silently: silently,
+            prefs: prefs,
             bodies: bodies,
             kinds: kinds,
           );
@@ -452,6 +465,7 @@ class BackgroundSync {
           folder,
           batch,
           silently: silently,
+          prefs: prefs,
           bodies: bodies,
           kinds: kinds,
         );
@@ -465,9 +479,11 @@ class BackgroundSync {
     MailFolder folder,
     List<MailMessage> messages, {
     required bool silently,
+    required SyncPrefs prefs,
     required Map<String, MailBody?> bodies,
     required Map<String, CalendarInvite?> kinds,
   }) async {
+    final car = await _forCar(prefs, account, messages, bodies: bodies);
     final batch = <MailNotification>[];
     for (final m in messages) {
       final invite = kinds.containsKey(m.id)
@@ -478,6 +494,7 @@ class BackgroundSync {
         m,
         invitation: invite?.isRequest ?? false,
         silent: silently,
+        car: car[m.id],
       ));
     }
     await _makeRoom(account, batch);
@@ -487,6 +504,74 @@ class BackgroundSync {
       notifications: batch,
     );
     return batch.length;
+  }
+
+  /// [messages], about to be announced, as the car is given them, by
+  /// message id: for each, who it is from and its own words to read out
+  /// (see [CarForm]). Empty unless Settings has the car on and Android
+  /// Auto has the phone on a car's screen now, which is asked only here,
+  /// when there is mail to announce: nowhere else is a message posted in
+  /// the car's form, or read whole to be announced.
+  ///
+  /// In the car each message's body is read, since the few words the list
+  /// has are not the message: one request to its server for each, which
+  /// also keeps it, so it opens at once later. [carReadWithin] is all the
+  /// batch may spend on it. One that could not be read in time, or at
+  /// all, is given the list's few words; one in [bodies] is not read
+  /// again, and one kept there as not read is not tried again.
+  ///
+  /// Never throws: a message that cannot be made ready for the car goes up
+  /// as it would anywhere else.
+  Future<Map<String, CarForm>> _forCar(
+    SyncPrefs prefs,
+    Account account,
+    List<MailMessage> messages, {
+    Map<String, MailBody?> bodies = const {},
+  }) async {
+    if (!prefs.car || messages.isEmpty) return const {};
+    try {
+      if (!await notifier.inCar()) {
+        // Said, with nothing of the mail, so a drive where nothing came up
+        // on the car's screen can be told from one with no new mail.
+        debugPrint('[myemail] car: not connected, new mail as on the phone');
+        return const {};
+      }
+    } catch (e) {
+      debugPrint('[myemail] car: could not tell whether connected: '
+          '${e.runtimeType}');
+      return const {};
+    }
+    final forms = <String, CarForm>{};
+    final spent = Stopwatch()..start();
+    var whole = 0;
+    for (final m in messages) {
+      var body = bodies[m.id];
+      final left = carReadWithin - spent.elapsed;
+      if (body == null && !bodies.containsKey(m.id) && left > Duration.zero) {
+        try {
+          body = await engine.loadMessageBody(m.id).timeout(left);
+        } catch (e) {
+          // Its kind alone: the error's text may carry the message's.
+          debugPrint('[myemail] car: a message not read whole: '
+              '${e.runtimeType}');
+        }
+      }
+      if (body != null) whole++;
+      try {
+        forms[m.id] = CarForm.forMessage(
+          m,
+          account,
+          body: body,
+          replyAll: prefs.carReplyAll,
+        );
+      } catch (e) {
+        debugPrint('[myemail] car: a message not made ready: '
+            '${e.runtimeType}');
+      }
+    }
+    debugPrint('[myemail] car: ${forms.length} of ${messages.length} to '
+        'read out, $whole whole, ${spent.elapsedMilliseconds} ms');
+    return forms;
   }
 
   /// [replyFiling] asked, or off where it is not given or cannot say.

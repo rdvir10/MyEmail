@@ -275,7 +275,22 @@ class SyncPrefs {
     this.vips = const {},
     this.vipOnlyAccountIds = const {},
     this.watchedFolderIds = const {},
+    this.car = true,
+    this.carReplyAll = false,
   });
+
+  /// Read new mail in the car (Android Auto): while Android Auto has the
+  /// phone on a car's screen, new mail is posted in the form it shows and
+  /// reads out, as it does a text: who it is from and to which account,
+  /// the message's own words, an answer by voice. Off, and anywhere but in
+  /// the car, new mail is posted as it always was. On from the start:
+  /// nothing changes for a phone that is never in a car.
+  final bool car;
+
+  /// Whom an answer spoken in the car goes to: the sender alone (false),
+  /// or everyone on the message (true). Android Auto offers one reply, so
+  /// it is chosen here; the phone's own notification keeps both.
+  final bool carReplyAll;
 
   /// Do Not Disturb, by account: see [QuietRule].
   final Map<String, QuietRule> quiet;
@@ -361,6 +376,8 @@ class SyncPrefs {
     Set<String>? vips,
     Set<String>? vipOnlyAccountIds,
     Set<String>? watchedFolderIds,
+    bool? car,
+    bool? carReplyAll,
   }) {
     return SyncPrefs(
       mode: mode ?? this.mode,
@@ -371,6 +388,8 @@ class SyncPrefs {
       vips: vips ?? this.vips,
       vipOnlyAccountIds: vipOnlyAccountIds ?? this.vipOnlyAccountIds,
       watchedFolderIds: watchedFolderIds ?? this.watchedFolderIds,
+      car: car ?? this.car,
+      carReplyAll: carReplyAll ?? this.carReplyAll,
     );
   }
 
@@ -401,6 +420,10 @@ class SyncPrefs {
         if (vips.isNotEmpty) 'vips': vips.toList()..sort(),
         if (vipOnlyAccountIds.isNotEmpty) 'vipOnly': vipOnlyAccountIds.toList(),
         if (watchedFolderIds.isNotEmpty) 'watched': watchedFolderIds.toList(),
+        // Only where they are not as they start: kept as it was for anyone
+        // who never touches them.
+        if (!car) 'car': false,
+        if (carReplyAll) 'carReplyAll': true,
       };
 
   /// Tolerant on purpose: this is read in a background isolate where a throw
@@ -453,6 +476,8 @@ class SyncPrefs {
       vips: _strings(json['vips']),
       vipOnlyAccountIds: _strings(json['vipOnly']),
       watchedFolderIds: _strings(json['watched']),
+      car: json['car'] != false,
+      carReplyAll: json['carReplyAll'] == true,
     );
   }
 
@@ -472,7 +497,9 @@ class SyncPrefs {
       mapEquals(other.quiet, quiet) &&
       setEquals(other.vips, vips) &&
       setEquals(other.vipOnlyAccountIds, vipOnlyAccountIds) &&
-      setEquals(other.watchedFolderIds, watchedFolderIds);
+      setEquals(other.watchedFolderIds, watchedFolderIds) &&
+      other.car == car &&
+      other.carReplyAll == carReplyAll;
 
   @override
   int get hashCode =>

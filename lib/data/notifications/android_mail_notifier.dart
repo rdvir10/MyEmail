@@ -1,4 +1,4 @@
-import 'package:flutter/services.dart' show PlatformException;
+import 'package:flutter/services.dart' show MethodChannel, PlatformException;
 import 'package:timezone/timezone.dart' as tz;
 import 'dart:async';
 import 'dart:io';
@@ -34,8 +34,10 @@ class AndroidMailNotifier implements MailNotifier {
     Future<Uint8List?> Function(int colorValue)? drawBadge,
     Future<Uint8List?> Function(int colorValue)? drawCalendar,
     Future<Directory?> Function()? postingMarks,
+    Future<bool?> Function()? carConnected,
     DateTime Function()? clock,
   })  : _plugin = plugin ?? FlutterLocalNotificationsPlugin(),
+        _carConnected = carConnected ?? _askAndroidAuto,
         _queue = queueAction ?? queueNotificationAction,
         _draw = drawBadge ?? drawAccountBadge,
         // A test's one drawer draws both, unless it gives the calendar's.
@@ -45,6 +47,36 @@ class AndroidMailNotifier implements MailNotifier {
 
   /// The time, for [_scheduleAt]: a test's own.
   final DateTime Function() _clock;
+
+  /// Asks Android whether Android Auto has the phone on a car's screen.
+  /// Replaced only by tests.
+  final Future<bool?> Function() _carConnected;
+
+  /// The notifications plugin's own channel. MyEmail's copy of the plugin
+  /// answers one more question on it, in every isolate the plugin is in:
+  /// see third_party/flutter_local_notifications/MYEMAIL.md.
+  static const _pluginChannel =
+      MethodChannel('dexterous.com/flutter/local_notifications');
+
+  static Future<bool?> _askAndroidAuto() =>
+      _pluginChannel.invokeMethod<bool>('myemailCarConnected');
+
+  /// How long Android has to say whether the phone is in a car. It asks
+  /// Android Auto, another app, which may need starting; new mail does not
+  /// wait on it longer than this.
+  static const carAnswerWithin = Duration(seconds: 2);
+
+  @override
+  Future<bool> inCar() async {
+    try {
+      return await _carConnected().timeout(carAnswerWithin) ?? false;
+    } catch (e) {
+      // Its kind alone; not in a car is the answer that changes nothing.
+      debugPrint('[myemail] car: could not ask whether connected: '
+          '${e.runtimeType}');
+      return false;
+    }
+  }
 
   /// Where [showNewMail] notes that it is posting under an account's group,
   /// so [dropEmptySummaries] in another isolate leaves that group alone:
@@ -618,71 +650,8 @@ class AndroidMailNotifier implements MailNotifier {
     // Before the first row goes up: see [_marks].
     await _notePosting(groupKey);
 
-    // Three, because Android shows three and hides the rest behind nothing.
-    //
-    // Reply and Reply all open a box in the shade rather than the app:
-    // `showsUserInterface` is false and the text comes back through
-    // RemoteInput, so the whole thing happens without the app coming to the
-    // front. Delete is the same, without the box.
-    //
-    // All three dismiss the notification as they are pressed. That is the
-    // confirmation; the alternative is a row that sits there saying
-    // "Sending..." while the network decides, which is worse to look at and
-    // no more honest. Anything that goes wrong afterwards says so in a
-    // notification of its own.
-    const replyBox = AndroidNotificationActionInput(label: 'Reply');
-    // An invitation's Accept and Decline open it in the app, which asks
-    // how the answer goes as its card does: sent now, with a message, or
-    // not sent at all. Reply stays, for a word to the organiser.
-    const invitationActions = <AndroidNotificationAction>[
-      AndroidNotificationAction(
-        NotificationActions.acceptId,
-        'Accept',
-        showsUserInterface: true,
-        cancelNotification: true,
-      ),
-      AndroidNotificationAction(
-        NotificationActions.declineId,
-        'Decline',
-        showsUserInterface: true,
-        cancelNotification: true,
-      ),
-      AndroidNotificationAction(
-        NotificationActions.replyId,
-        'Reply',
-        inputs: [replyBox],
-        showsUserInterface: false,
-        cancelNotification: true,
-        semanticAction: SemanticAction.reply,
-      ),
-    ];
-    const actions = <AndroidNotificationAction>[
-      AndroidNotificationAction(
-        NotificationActions.replyId,
-        'Reply',
-        inputs: [replyBox],
-        showsUserInterface: false,
-        cancelNotification: true,
-        semanticAction: SemanticAction.reply,
-      ),
-      AndroidNotificationAction(
-        NotificationActions.replyAllId,
-        'Reply all',
-        inputs: [AndroidNotificationActionInput(label: 'Reply all')],
-        showsUserInterface: false,
-        cancelNotification: true,
-        semanticAction: SemanticAction.reply,
-      ),
-      AndroidNotificationAction(
-        NotificationActions.deleteId,
-        'Delete',
-        showsUserInterface: false,
-        cancelNotification: true,
-        semanticAction: SemanticAction.delete,
-      ),
-    ];
-
     for (final n in notifications) {
+      final car = n.car;
       await _plugin.show(
         id: n.id,
         title: n.title,
@@ -699,7 +668,12 @@ class AndroidMailNotifier implements MailNotifier {
             tag: n.payload,
             importance: Importance.high,
             priority: Priority.high,
-            category: AndroidNotificationCategory.email,
+            // For the car, a message: Android's cars show and read out
+            // only what says it is one, and Android Auto's own rule is
+            // not written down anywhere, so it is given what a text has.
+            category: car == null
+                ? AndroidNotificationCategory.email
+                : AndroidNotificationCategory.message,
             // In a meeting, for an account quiet in meetings: this one row
             // goes up without a sound, a vibration or a pop-up, on the same
             // channel (Android's setSilent, which makes it a child that
@@ -709,23 +683,29 @@ class AndroidMailNotifier implements MailNotifier {
             // Meeting mail wears the calendar, as the reminders do; the
             // rest the envelope set in ensureReady.
             icon: n.meeting ? calendarIcon : null,
-            actions: n.invitation ? invitationActions : actions,
+            actions: newMailActions(invitation: n.invitation, car: car),
             when: n.when.millisecondsSinceEpoch,
             color: Color(account.colorValue),
             // Meeting mail has a calendar on the account's colour, as a
             // reminder has; the rest the app's dart.
             largeIcon:
                 await _badgeFor(account.colorValue, calendar: n.meeting),
-            // The subject and preview are two lines and will be cut off
-            // otherwise; expanding the notification should show the whole
-            // thing, which is often the entire message.
-            styleInformation: BigTextStyleInformation(
-              n.body,
-              contentTitle: n.title,
-              // The account by the name it has in the app, on the line
-              // under the sender: an address was cut short there.
-              summaryText: account.displayName,
-            ),
+            // The account under the sender, where the other form's
+            // summaryText puts it: a conversation has no line of its own
+            // for it.
+            subText: car == null ? null : account.displayName,
+            styleInformation: car == null
+                // The subject and preview are two lines and will be cut off
+                // otherwise; expanding the notification should show the
+                // whole thing, which is often the entire message.
+                ? BigTextStyleInformation(
+                    n.body,
+                    contentTitle: n.title,
+                    // The account by the name it has in the app, on the
+                    // line under the sender: an address was cut short there.
+                    summaryText: account.displayName,
+                  )
+                : carConversation(n, car),
           ),
         ),
       );
@@ -763,6 +743,118 @@ class AndroidMailNotifier implements MailNotifier {
           ),
         ),
       ),
+    );
+  }
+
+  /// The buttons on a message's notification.
+  ///
+  /// Three, because Android shows three and hides the rest behind nothing.
+  ///
+  /// Reply and Reply all open a box in the shade rather than the app:
+  /// `showsUserInterface` is false and the text comes back through
+  /// RemoteInput, so the whole thing happens without the app coming to the
+  /// front. Delete is the same, without the box.
+  ///
+  /// All three dismiss the notification as they are pressed. That is the
+  /// confirmation; the alternative is a row that sits there saying
+  /// "Sending..." while the network decides, which is worse to look at and
+  /// no more honest. Anything that goes wrong afterwards says so in a
+  /// notification of its own.
+  ///
+  /// An [invitation]'s Accept and Decline open it in the app, which asks
+  /// how the answer goes as its card does: sent now, with a message, or
+  /// not sent at all. Reply stays, for a word to the organiser.
+  ///
+  /// With [car], for Android Auto, which takes two things from a
+  /// conversation's buttons and nothing else: the one marked as its reply,
+  /// which must take text and open nothing, and one marked as mark as
+  /// read, which must open nothing. The phone's buttons stay as they are,
+  /// and only the reply chosen in Settings is marked: marked on both, as
+  /// they are on the phone alone, Android Auto would take whichever it
+  /// came to first. Mark as read is carried unseen (Android's invisible
+  /// action), so the phone's row has no fourth button.
+  static List<AndroidNotificationAction> newMailActions({
+    required bool invitation,
+    CarForm? car,
+  }) {
+    const replyBox = AndroidNotificationActionInput(label: 'Reply');
+    // An invitation has no Reply all, so its Reply is the car's.
+    final carRepliesToAll = car != null && car.replyAll && !invitation;
+    final reply = AndroidNotificationAction(
+      NotificationActions.replyId,
+      'Reply',
+      inputs: const [replyBox],
+      showsUserInterface: false,
+      cancelNotification: true,
+      semanticAction:
+          carRepliesToAll ? SemanticAction.none : SemanticAction.reply,
+    );
+    return [
+      if (invitation) ...[
+        const AndroidNotificationAction(
+          NotificationActions.acceptId,
+          'Accept',
+          showsUserInterface: true,
+          cancelNotification: true,
+        ),
+        const AndroidNotificationAction(
+          NotificationActions.declineId,
+          'Decline',
+          showsUserInterface: true,
+          cancelNotification: true,
+        ),
+        reply,
+      ] else ...[
+        reply,
+        AndroidNotificationAction(
+          NotificationActions.replyAllId,
+          'Reply all',
+          inputs: const [AndroidNotificationActionInput(label: 'Reply all')],
+          showsUserInterface: false,
+          cancelNotification: true,
+          semanticAction: car == null || carRepliesToAll
+              ? SemanticAction.reply
+              : SemanticAction.none,
+        ),
+        const AndroidNotificationAction(
+          NotificationActions.deleteId,
+          'Delete',
+          showsUserInterface: false,
+          cancelNotification: true,
+          semanticAction: SemanticAction.delete,
+        ),
+      ],
+      if (car != null)
+        const AndroidNotificationAction(
+          NotificationActions.readId,
+          'Mark as read',
+          showsUserInterface: false,
+          cancelNotification: true,
+          semanticAction: SemanticAction.markAsRead,
+          invisible: true,
+        ),
+    ];
+  }
+
+  /// [n] as a conversation, the one form Android Auto shows and reads out
+  /// (Android's MessagingStyle): each part of [car] a message from the one
+  /// sender, whose name is what Android Auto says and shows, so the
+  /// account is in it. Not a group, and with no title of its own: Android
+  /// says to give one only to a group, and then says the title, not the
+  /// sender.
+  static MessagingStyleInformation carConversation(
+    MailNotification n,
+    CarForm car,
+  ) {
+    final sender = Person(name: car.from, key: n.payload);
+    return MessagingStyleInformation(
+      // Whoever holds the phone, whom Android names on messages of their
+      // own. There are none: an answer takes the notification down.
+      const Person(name: 'You'),
+      groupConversation: false,
+      messages: [
+        for (final part in car.parts) Message(part, n.when, sender),
+      ],
     );
   }
 

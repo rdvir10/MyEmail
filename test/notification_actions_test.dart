@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:enough_mail/enough_mail.dart' as em;
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart' as http_testing;
@@ -10,7 +11,10 @@ import 'package:myemail/data/compose/graph_sender.dart';
 import 'package:myemail/data/cache/cache_store.dart';
 import 'package:myemail/data/credential_store.dart';
 import 'package:myemail/data/imap/cached_imap_engine.dart';
+import 'package:myemail/data/notifications/android_mail_notifier.dart';
+import 'package:myemail/data/notifications/mail_notifier.dart';
 import 'package:myemail/data/notifications/notification_actions.dart';
+import 'package:myemail/data/notifications/pending_actions.dart';
 import 'package:myemail/domain/account.dart';
 import 'package:myemail/domain/folder_role.dart';
 import 'package:myemail/domain/mail_message.dart';
@@ -435,6 +439,111 @@ void main() {
     });
   });
 
+  group('marking read, which the car does once it has read a message out',
+      () {
+    test('is a press the app knows, and leaves the message read', () async {
+      final (account, message) = await arrival();
+      expect(message.isRead, isFalse);
+      expect(NotificationActions.isKnown(NotificationActions.readId), isTrue);
+
+      final outcome = await actionsFor(account)
+          .perform(NotificationActions.readId, message.id, null);
+
+      expect(outcome, ActionOutcome.markedRead);
+      expect((await engine.cachedMessage(message.id))!.isRead, isTrue);
+      expect(server.folder('INBOX').messages.values.single.isRead, isTrue);
+      expect(server.folder('INBOX').messages, hasLength(1),
+          reason: 'read, not deleted');
+      expect(outcome.message, isNull, reason: 'nobody pressed anything');
+      expect(outcome.worthRetrying, isFalse);
+    });
+
+    test('that does not take is tried again, and never said', () async {
+      // Nobody pressed a button they could see, and the message is in the
+      // Inbox, unread, to say so.
+      final (account, message) = await arrival();
+      server.failWith = StateError('the server said no');
+
+      final outcome = await actionsFor(account)
+          .perform(NotificationActions.readId, message.id, null);
+
+      expect(outcome, ActionOutcome.notMarkedRead);
+      expect(outcome.worthRetrying, isTrue);
+      expect(outcome.message, isNull);
+    });
+  });
+
+  // Android Auto presses the one button marked as its reply, with the words
+  // it heard, as the shade presses one with words typed: from the button
+  // the car is given, through the notifier, to the message sent.
+  group('a reply spoken in the car', () {
+    Future<PendingAction> spoken(
+      String words, {
+      required String to,
+      required bool replyAll,
+    }) async {
+      final plugin = _Plugin();
+      final pressed = <PendingAction>[];
+      final notifier = AndroidMailNotifier(
+        plugin: plugin,
+        queueAction: (action) async => pressed.add(action),
+      );
+      await notifier.ensureReady();
+      final forCar = AndroidMailNotifier.newMailActions(
+        invitation: false,
+        car: CarForm(
+          from: 'Dana to Ron',
+          parts: const ['Thursday'],
+          replyAll: replyAll,
+        ),
+      ).where((a) => a.semanticAction == SemanticAction.reply).single;
+
+      plugin.tapped!(NotificationResponse(
+        notificationResponseType:
+            NotificationResponseType.selectedNotificationAction,
+        actionId: forCar.id,
+        payload: to,
+        input: words,
+      ));
+      await pumpEventQueue();
+      expect(await notifier.takeLaunchPayload(), isNull,
+          reason: 'nothing opens: the car may not show the app');
+      return pressed.single;
+    }
+
+    test('goes to the sender alone, quoting what it answers', () async {
+      final (account, message) =
+          await arrival(alsoTo: ['barry@example.com']);
+
+      final press =
+          await spoken('Ten works.', to: message.id, replyAll: false);
+      final outcome = await actionsFor(account)
+          .perform(press.actionId, press.messageId, press.typed);
+
+      expect(outcome, ActionOutcome.sent);
+      final sent = sender.sent.single;
+      expect(sent, contains('Ten works.'));
+      expect(sent, contains('Re: Thursday'));
+      expect(sent, contains('dana@example.com'));
+      expect(sent, isNot(contains('barry@example.com')));
+      expect(sent, contains('Can you make ten?'));
+      expect((await engine.cachedMessage(message.id))!.isRead, isTrue);
+    });
+
+    test('goes to everyone where Settings says so', () async {
+      final (account, message) =
+          await arrival(alsoTo: ['barry@example.com']);
+
+      final press = await spoken('Ten works.', to: message.id, replyAll: true);
+      final outcome = await actionsFor(account)
+          .perform(press.actionId, press.messageId, press.typed);
+
+      expect(outcome, ActionOutcome.sent);
+      expect(sender.sent.single, contains('Ten works.'));
+      expect(sender.sent.single, contains('barry@example.com'));
+    });
+  });
+
   group('what the shade says back', () {
     test('a reply that went and a delete that worked say nothing', () {
       // The notification going away is the confirmation. A row saying "Sent"
@@ -485,4 +594,31 @@ class _RecordingSender extends SmtpSender {
     if (mayHaveGone) throw const SendMayHaveGone('no answer');
     sent.add(message.renderMessage());
   }
+}
+
+/// Android's side, reduced to handing over a press.
+class _Plugin implements FlutterLocalNotificationsPlugin {
+  DidReceiveNotificationResponseCallback? tapped;
+
+  @override
+  Future<bool?> initialize({
+    required InitializationSettings settings,
+    DidReceiveNotificationResponseCallback? onDidReceiveNotificationResponse,
+    DidReceiveBackgroundNotificationResponseCallback?
+        onDidReceiveBackgroundNotificationResponse,
+  }) async {
+    tapped = onDidReceiveNotificationResponse;
+    return true;
+  }
+
+  @override
+  Future<NotificationAppLaunchDetails?> getNotificationAppLaunchDetails() async =>
+      null;
+
+  @override
+  T? resolvePlatformSpecificImplementation<
+      T extends FlutterLocalNotificationsPlatform>() => null;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

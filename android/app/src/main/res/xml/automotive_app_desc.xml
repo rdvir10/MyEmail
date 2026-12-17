@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What MyEmail offers Android Auto: its new-mail notifications, shown on
+     the car's screen and read out as conversations. Nothing else: no
+     screens of its own, and it is not an SMS app. Named by the
+     com.google.android.gms.car.application meta-data in the manifest. -->
+<automotiveApp>
+    <uses name="notification"/>
+</automotiveApp>

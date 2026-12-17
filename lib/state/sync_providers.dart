@@ -112,6 +112,20 @@ class SyncSettings extends AsyncNotifier<SyncPrefs> {
     await _save(current.withAccountMuted(accountId, muted));
   }
 
+  /// Whether new mail is read out in the car: see [SyncPrefs.car]. Nothing
+  /// to schedule and nothing to ask Android for; the next new mail is
+  /// posted by it.
+  Future<void> setCar(bool on) async {
+    final current = state.value ?? const SyncPrefs();
+    await _save(current.copyWith(car: on));
+  }
+
+  /// Whom an answer spoken in the car goes to: see [SyncPrefs.carReplyAll].
+  Future<void> setCarReplyAll(bool everyone) async {
+    final current = state.value ?? const SyncPrefs();
+    await _save(current.copyWith(carReplyAll: everyone));
+  }
+
   /// [accountId]'s Do Not Disturb, or none.
   Future<void> setQuiet(String accountId, QuietRule? rule) async {
     final current = state.value ?? const SyncPrefs();

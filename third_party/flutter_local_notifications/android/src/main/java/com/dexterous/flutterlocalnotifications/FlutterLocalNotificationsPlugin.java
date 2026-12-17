@@ -16,6 +16,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
 import android.content.res.AssetFileDescriptor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -26,6 +27,8 @@ import android.os.Build;
 import android.os.Build.VERSION;
 import android.os.Build.VERSION_CODES;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.Settings;
 import android.service.notification.StatusBarNotification;
 import android.text.Html;
@@ -152,6 +155,7 @@ public class FlutterLocalNotificationsPlugin
       "getActiveNotificationMessagingStyle";
   private static final String GET_NOTIFICATION_CHANNELS_METHOD = "getNotificationChannels";
   private static final String START_FOREGROUND_SERVICE = "startForegroundService";
+  private static final String MYEMAIL_CAR_CONNECTED_METHOD = "myemailCarConnected";
   private static final String STOP_FOREGROUND_SERVICE = "stopForegroundService";
   private static final String PENDING_NOTIFICATION_REQUESTS_METHOD = "pendingNotificationRequests";
   private static final String GET_ACTIVE_NOTIFICATIONS_METHOD = "getActiveNotifications";
@@ -463,7 +467,7 @@ public class FlutterLocalNotificationsPlugin
     setProgress(notificationDetails, builder);
     setCategory(notificationDetails, builder);
     setTimeoutAfter(notificationDetails, builder);
-    preferSmallIcon(builder);
+    preferSmallIcon(builder, notificationDetails);
     Notification notification = builder.build();
     if (notificationDetails.additionalFlags != null
         && notificationDetails.additionalFlags.length > 0) {
@@ -537,17 +541,82 @@ public class FlutterLocalNotificationsPlugin
             .build());
   }
 
-  private static void preferSmallIcon(NotificationCompat.Builder builder) {
+  private static void preferSmallIcon(
+      NotificationCompat.Builder builder, NotificationDetails details) {
     try {
       Object key = Notification.class.getField("EXTRA_PREFER_SMALL_ICON").get(null);
       if (key instanceof String) {
         builder.getExtras().putBoolean((String) key, true);
-        if (!drawsLauncherIconWhateverIsAsked()) {
+        if (!drawsLauncherIconWhateverIsAsked() && !isForTheCar(details)) {
           builder.setLargeIcon((android.graphics.Bitmap) null);
         }
       }
     } catch (ReflectiveOperationException | RuntimeException e) {
       // Before the key existed: nothing to ask for.
+    }
+  }
+
+  /**
+   * MyEmail: whether this notification is one Android Auto shows, a
+   * conversation (MessagingStyle), which MyEmail posts for new mail only
+   * while the phone is on a car's screen. Android Auto shows the large icon
+   * as the conversation's picture, and it is the one place on the car's
+   * screen that the account's colour can be, so there it stays.
+   */
+  private static boolean isForTheCar(NotificationDetails details) {
+    return details.style == NotificationStyle.Messaging;
+  }
+
+  /**
+   * MyEmail: whether Android Auto has this phone on a car's screen now, for
+   * the Dart side to ask on the plugin's own channel, in whichever isolate
+   * is posting new mail. New mail is posted as a conversation, which is what
+   * Android Auto shows and reads out, only while it does; anywhere else it
+   * keeps the form it always had.
+   *
+   * <p>Asked the way androidx.car.app's CarConnection asks, without the
+   * library: Android Auto answers a query at this address with one row, 0
+   * for not connected, 1 for a car that runs Android itself and 2 for a
+   * phone shown on a car's screen. The app's manifest has to name the
+   * address under queries, or Android 11 and later hide it. Off the main
+   * thread, since the answer comes from another app, which may need
+   * starting.
+   */
+  private void carConnected(final Result result) {
+    final Context context = applicationContext;
+    new Thread(
+            () -> {
+              final boolean connected = isCarConnected(context);
+              new Handler(Looper.getMainLooper()).post(() -> result.success(connected));
+            },
+            "myemail-car-connected")
+        .start();
+  }
+
+  static boolean isCarConnected(Context context) {
+    Cursor cursor = null;
+    try {
+      cursor =
+          context
+              .getContentResolver()
+              .query(
+                  Uri.parse("content://androidx.car.app.connection"),
+                  new String[] {"CarConnectionState"},
+                  null,
+                  null,
+                  null);
+      if (cursor == null) {
+        return false;
+      }
+      int column = cursor.getColumnIndex("CarConnectionState");
+      return column >= 0 && cursor.moveToNext() && cursor.getInt(column) != 0;
+    } catch (RuntimeException e) {
+      // No Android Auto on this phone, or it would not say: not in a car.
+      return false;
+    } finally {
+      if (cursor != null) {
+        cursor.close();
+      }
     }
   }
 
@@ -1681,6 +1750,9 @@ public class FlutterLocalNotificationsPlugin
         break;
       case STOP_FOREGROUND_SERVICE:
         stopForegroundService(result);
+        break;
+      case MYEMAIL_CAR_CONNECTED_METHOD:
+        carConnected(result);
         break;
       default:
         result.notImplemented();

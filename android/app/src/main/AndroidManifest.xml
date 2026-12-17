@@ -279,6 +279,17 @@
                 android:resource="@xml/update_paths" />
         </provider>
 
+        <!-- Android Auto: new mail on the car's screen, read out and
+             answered by voice, as a text is. Android Auto shows an app's
+             conversations (MessagingStyle notifications with a reply and a
+             mark-as-read action) only if the app says here that it means
+             them for the car; res/xml/automotive_app_desc.xml says which
+             kind of thing it offers, notifications and nothing else. See
+             AndroidMailNotifier.newMailActions. -->
+        <meta-data
+            android:name="com.google.android.gms.car.application"
+            android:resource="@xml/automotive_app_desc"/>
+
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->
         <meta-data
@@ -323,5 +334,11 @@
             <action android:name="android.intent.action.VIEW"/>
             <data android:mimeType="*/*"/>
         </intent>
+        <!-- Whether Android Auto has the phone on a car's screen: asked of
+             Android Auto itself at this address when new mail is announced
+             (isCarConnected in the notifications plugin's copy). Android 11
+             and later hide the address unless it is named here, and the
+             answer is then always "not in a car". -->
+        <provider android:authorities="androidx.car.app.connection"/>
     </queries>
 </manifest>

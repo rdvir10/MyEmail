@@ -473,6 +473,151 @@ void main() {
       expect(notifier.posted, hasLength(1));
     });
 
+    group('in the car', () {
+      const reply = 'Noon it is.\n'
+          '\n'
+          'On Thu, 22 Oct 2026 at 10:00, Dana Levi <dana@example.com> '
+          'wrote:\n'
+          '> Lunch on Friday?\n';
+
+      /// An account whose Inbox has had its first pass, and then one new
+      /// message, a reply with the thread quoted under it.
+      Future<Account> newReply() async {
+        final account = await addAccount();
+        await sync().run();
+        server.folder('INBOX').deliver(
+              subject: 'Re: Lunch',
+              date: _now.subtract(const Duration(minutes: 5)),
+              body: reply,
+            );
+        return account;
+      }
+
+      Iterable<String> bodiesRead() =>
+          server.calls.where((c) => c.endsWith(' BODY'));
+
+      test("new mail is given the car's form: who and to which account, "
+          'and this message alone, read whole', () async {
+        await newReply();
+        notifier.car = true;
+
+        final report = await sync().run();
+
+        expect(report.posted, 1);
+        final car = notifier.posted.single.car!;
+        expect(car.from, 'someone@example.com to Personal');
+        expect(car.parts, ['Re: Lunch\n\nNoon it is.']);
+        expect(car.replyAll, isFalse);
+        expect(bodiesRead(), hasLength(1));
+        // What the phone shows of it is what it shows anywhere.
+        expect(notifier.posted.single.title, 'someone@example.com');
+        expect(notifier.posted.single.body, startsWith('Re: Lunch'));
+      });
+
+      test('out of the car it is as it was, and is not read for it',
+          () async {
+        await newReply();
+        notifier.car = false;
+
+        await sync().run();
+
+        expect(notifier.posted.single.car, isNull);
+        expect(bodiesRead(), isEmpty);
+        expect(notifier.carAsked, 1, reason: 'asked as it is announced');
+      });
+
+      test('nothing is asked while there is nothing to announce', () async {
+        await addAccount();
+        notifier.car = true;
+        await sync().run();
+        await sync().run();
+
+        expect(notifier.carAsked, 0);
+      });
+
+      test('switched off in Settings, the car is not asked at all',
+          () async {
+        await newReply();
+        notifier.car = true;
+        state.prefs = state.prefs.copyWith(car: false);
+
+        await sync().run();
+
+        expect(notifier.posted.single.car, isNull);
+        expect(notifier.carAsked, 0);
+        expect(bodiesRead(), isEmpty);
+      });
+
+      test('its reply goes to everyone where Settings says so', () async {
+        await newReply();
+        notifier.car = true;
+        state.prefs = state.prefs.copyWith(carReplyAll: true);
+
+        await sync().run();
+
+        expect(notifier.posted.single.car!.replyAll, isTrue);
+      });
+
+      test('a message that cannot be read whole goes up all the same',
+          () async {
+        final bodiless = _NoBodies();
+        server = bodiless;
+        server.folder('INBOX', role: FolderRole.inbox);
+        await newReply();
+        notifier.car = true;
+
+        final report = await sync().run();
+
+        expect(report.posted, 1);
+        expect(report.failures, isEmpty);
+        expect(bodiless.asked, 1);
+        expect(notifier.posted.single.car!.parts, ['Re: Lunch']);
+      });
+
+      test('one slow to read does not hold new mail back past its time',
+          () async {
+        final slow = _NoBodies(after: const Duration(milliseconds: 1500));
+        server = slow;
+        server.folder('INBOX', role: FolderRole.inbox);
+        await newReply();
+        server.folder('INBOX').deliver(
+              subject: 'Another',
+              date: _now.subtract(const Duration(minutes: 4)),
+            );
+        notifier.car = true;
+
+        final spent = Stopwatch()..start();
+        final report = await BackgroundSync(
+          engine: engine,
+          notifier: notifier,
+          state: state,
+          carReadWithin: const Duration(milliseconds: 60),
+          clock: () => _now,
+        ).run();
+
+        expect(spent.elapsed, lessThan(const Duration(milliseconds: 1000)));
+        expect(report.posted, 2);
+        expect(slow.asked, 1,
+            reason: 'the time is for the batch, not for each message');
+        expect(
+          {for (final n in notifier.posted) n.car!.parts.single},
+          {'Re: Lunch', 'Another'},
+        );
+      });
+
+      test('snoozed mail brought back is given it too', () async {
+        final account = await newReply();
+        final inbox = await engine.loadMessages('${account.id}:INBOX');
+        notifier.car = true;
+
+        final posted = await sync().announceWoken([inbox.first.id]);
+
+        expect(posted, 1);
+        expect(notifier.posted.single.car!.parts,
+            ['Re: Lunch\n\nNoon it is.']);
+      });
+    });
+
     test('a message read before the pass ran is not announced', () async {
       await addAccount();
       await sync().run();
@@ -582,6 +727,31 @@ void main() {
       expect(SyncPrefs.fromJson(prefs.toJson()), prefs);
     });
 
+    test('reading new mail in the car is on from the start, its reply to '
+        'the sender, and both are kept once changed', () {
+      const prefs = SyncPrefs();
+      expect(prefs.car, isTrue);
+      expect(prefs.carReplyAll, isFalse);
+      // Written before the car was thought of: as it starts.
+      final old = SyncPrefs.fromJson({'mode': 'periodic', 'notify': true});
+      expect(old.car, isTrue);
+      expect(old.carReplyAll, isFalse);
+
+      final changed = prefs.copyWith(car: false, carReplyAll: true);
+      expect(changed, isNot(prefs));
+      final back = SyncPrefs.fromJson(changed.toJson());
+      expect(back.car, isFalse);
+      expect(back.carReplyAll, isTrue);
+      expect(back, changed);
+      expect(
+        SyncPrefs.fromJson(prefs.copyWith(carReplyAll: true).toJson()),
+        prefs.copyWith(carReplyAll: true),
+      );
+      // Left as they start, nothing more is written than was.
+      expect(prefs.toJson().keys, isNot(contains('car')));
+      expect(prefs.toJson().keys, isNot(contains('carReplyAll')));
+    });
+
     test('a malformed record falls back to the default rather than throwing',
         () {
       // It is read in a background isolate, where a throw is a silent death.
@@ -642,6 +812,22 @@ class _ThrowingNotifier extends FakeMailNotifier {
     required List<MailNotification> notifications,
   }) async =>
       throw StateError('no notification channel');
+}
+
+/// A server that will not give a message's body: at once, or [after] a
+/// while, as one on a poor line does.
+class _NoBodies extends FakeImapTransport {
+  _NoBodies({this.after});
+
+  final Duration? after;
+  int asked = 0;
+
+  @override
+  Future<MailBody> fetchBody(String path, int uid) async {
+    asked++;
+    if (after != null) await Future<void>.delayed(after!);
+    throw StateError('no body to be had');
+  }
 }
 
 /// Fails every call once [failing] is set, so a pass can be run against an

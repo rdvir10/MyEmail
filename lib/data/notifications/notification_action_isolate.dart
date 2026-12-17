@@ -260,8 +260,7 @@ Future<DrainResult> drainPendingNotificationActions({
       } catch (_) {
         // A reply that threw still has its words only here, and says so as
         // a reply, not as a Delete.
-        outcome =
-            _isReply(action) ? ActionOutcome.notKept : ActionOutcome.failed;
+        outcome = _notDone(action);
       } finally {
         beat.cancel();
       }
@@ -278,7 +277,7 @@ Future<DrainResult> drainPendingNotificationActions({
         continue;
       }
       if (waitedTooLong) {
-        outcome = _isReply(action) ? ActionOutcome.notKept : ActionOutcome.failed;
+        outcome = _notDone(action);
       }
 
       // Reported before it leaves the queue when the report is the only
@@ -309,6 +308,16 @@ Future<DrainResult> drainPendingNotificationActions({
 bool _isReply(PendingAction action) =>
     action.actionId == NotificationActions.replyId ||
     action.actionId == NotificationActions.replyAllId;
+
+/// What a press that threw, or waited too long for a connection, comes to.
+/// A reply still has its words only here, and says so as a reply, not as a
+/// Delete; the car's mark as read says nothing, as nobody pressed anything
+/// they could see.
+ActionOutcome _notDone(PendingAction action) => _isReply(action)
+    ? ActionOutcome.notKept
+    : action.actionId == NotificationActions.readId
+        ? ActionOutcome.notMarkedRead
+        : ActionOutcome.failed;
 
 Future<(NotificationActions, Future<void> Function())> _openActions() async {
   final prefs = await SharedPreferencesWithCache.create(

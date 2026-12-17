@@ -413,6 +413,29 @@ void main() {
       expect(reported, ['notKept:Thursday is fine.']);
     });
 
+    test("the car's mark as read that throws is let go without a word",
+        () async {
+      // Said as a failed Delete, it was "the message is where it was",
+      // about a button nobody pressed.
+      await queue().add(PendingAction(
+        actionId: NotificationActions.readId,
+        messageId: await anInboxMessage(),
+      ));
+      final reported = <ActionOutcome>[];
+
+      for (var i = 0; i < maxActionAttempts; i++) {
+        await drainPendingNotificationActions(
+          queue: queue(),
+          open: () async => (_Throwing(engine), () async {}),
+          report: (outcome, action) async => reported.add(outcome),
+        );
+      }
+
+      expect(reported, [ActionOutcome.notMarkedRead]);
+      expect(reported.single.message, isNull);
+      expect(await queue().waiting(), isEmpty);
+    });
+
     test('a stop asked for before a reply goes leaves it to be sent later',
         () async {
       // Sent inside the stop's grace and cut off, it came back as "may or
