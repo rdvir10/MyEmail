@@ -123,6 +123,44 @@ void main() {
       expect(own.history, isTrue);
     });
 
+    test('on the web and on a phone with headers in a language not known '
+        'here: by the name Outlook gives the place', () {
+      // Swedish again. Nothing in the words says where the earlier mail
+      // starts; the id on the element does.
+      String reply(String start) => '<div>Tack, jag har den.</div>$start'
+          '<b>Från:</b> Dana Levi &lt;dana@example.com&gt;<br>'
+          '<b>Skickat:</b> den 22 oktober 2026 10:00<br><b>Till:</b> Ron<br>'
+          '<b>Ämne:</b> Siffror<div>&nbsp;</div></div>'
+          '<div>Här är siffrorna.</div>';
+      for (final start in [
+        '<hr tabindex="-1"><div id="divRplyFwdMsg" dir="ltr">',
+        // As it is once another Outlook has passed it on.
+        '<hr tabindex="-1"><div id="x_divRplyFwdMsg" dir="ltr">',
+        '<div id="appendonsend"></div><div dir="ltr">',
+        '<div id="mail-editor-reference-message-container"><div>',
+      ]) {
+        final own = ownWords(text: '', html: reply(start));
+        expect(own.text, 'Tack, jag har den.', reason: start);
+        expect(own.history, isTrue, reason: start);
+      }
+    });
+
+    test('in plain text made from its HTML, the bold headers in asterisks',
+        () {
+      final own = ownWords(
+        text: 'Thanks, got it.\n'
+            '\n'
+            '*From:* Dana Levi <dana@example.com>\n'
+            '*Sent:* Thursday, October 22, 2026 10:00 AM\n'
+            '*To:* Ron <ron@example.com>\n'
+            '*Subject:* Numbers\n'
+            '\n'
+            'Here are the numbers.\n',
+      );
+      expect(own.text, 'Thanks, got it.');
+      expect(own.history, isTrue);
+    });
+
     test('on a phone, in HTML: its "Get Outlook for Android" goes too', () {
       final own = ownWords(
         text: '',
@@ -295,6 +333,41 @@ void main() {
     });
   });
 
+  group('in HTML', () {
+    test("Yahoo's and Proton's earlier mail, by the class they give it", () {
+      for (final name in ['yahoo_quoted', 'protonmail_quote']) {
+        final own = ownWords(
+          text: '',
+          html: '<div>Sounds good.</div><div class="$name">'
+              '<div>Dana Levi schrieb am Donnerstag:</div>'
+              '<div>Lunch on Friday?</div></div>',
+        );
+        expect(own.text, 'Sounds good.', reason: name);
+        expect(own.history, isTrue, reason: name);
+      }
+    });
+
+    test('what a newsletter hides is not read, nor its styles', () {
+      final own = ownWords(
+        text: '',
+        html: '<html><head><style>p{color:red}</style></head><body>'
+            '<div style="display:none;max-height:0">Hidden first line</div>'
+            '<p>The sale starts on Friday.</p></body></html>',
+      );
+      expect(own.text, 'The sale starts on Friday.');
+      expect(own.history, isFalse);
+    });
+
+    test('cells of a table are apart, and a line break is a line', () {
+      final own = ownWords(
+        text: '',
+        html: '<table><tr><td>Total</td><td>120</td></tr></table>'
+            '<div>First line<br>second line</div>',
+      );
+      expect(own.text, 'Total 120\nFirst line\nsecond line');
+    });
+  });
+
   group("the sender's own words are not taken for history", () {
     test('a message that begins "From:"', () {
       final own = ownWords(
@@ -431,7 +504,9 @@ void main() {
     test('a part breaks at a paragraph where one ends in its second half',
         () {
       final first = 'a' * 700;
-      final second = 'b' * 700;
+      // A sentence ends later, still inside the first part's room: the
+      // paragraph is the better place to stop.
+      final second = 'It starts here. ${'b' * 700}';
       expect(wordsForCar(subject: 'S', text: '$first\n\n$second'),
           ['S\n\n$first', second]);
     });
