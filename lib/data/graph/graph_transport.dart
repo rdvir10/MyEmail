@@ -152,33 +152,49 @@ class GraphTransport implements ImapTransport, LooksOnce {
   @override
   Future<List<RemoteFolder>> listFolders() => _listing('asked');
 
-  /// [listFolders], said in the log as for [why].
+  /// [listFolders], said in the log as for [why]. Each ask gets a list of
+  /// its own, the one that began the walk too.
   Future<List<RemoteFolder>> _listing(String why) {
+    if (_closed) return Future.error(_closedFailure);
     final next = _nextWalk;
-    if (next != null) return _shared(next, why);
+    if (next != null) return _shared(next, why, 'one about to begin');
     final running = _walk;
-    if (running == null) return _walkFor(why);
-    if (running.from == api.changeMark) return _shared(running.done, why);
+    if (running == null) return _walkFor(why).then(List.of);
+    if (running.from == api.changeMark) {
+      return _shared(running.done, why, 'one under way');
+    }
     late final Future<List<RemoteFolder>> after;
     after = running.done
         // Its failure is told to whoever asked for it.
         .then((_) {}, onError: (Object _) {})
         .then((_) {
       if (identical(_nextWalk, after)) _nextWalk = null;
+      // Let go of while it waited: the account removed, or signed in
+      // again. Walked on the closed connection, it opened another that was
+      // never closed, and wrote the folder list of an account just removed
+      // back into preferences.
+      if (_closed) throw _closedFailure;
       return _walkFor('$why, after a change');
     });
     _nextWalk = after;
-    return after;
+    return after.then(List.of);
   }
 
-  /// A listing under way, for one more ask. Each gets a list of its own.
+  /// A listing under way or about to begin ([which]), for one more ask.
   Future<List<RemoteFolder>> _shared(
     Future<List<RemoteFolder>> walk,
     String why,
+    String which,
   ) {
-    debugPrint('[myemail] folders listing shared ($why): one under way');
+    debugPrint('[myemail] folders listing shared ($why): $which');
     return walk.then(List.of);
   }
+
+  /// Set by [close]; see [_listing].
+  bool _closed = false;
+
+  static const _closedFailure =
+      ConnectionFailed('The connection to Microsoft was closed.');
 
   /// One walk of the folders, said in the log as for [why]: how many
   /// requests it took, and how long.
@@ -1689,6 +1705,7 @@ class GraphTransport implements ImapTransport, LooksOnce {
 
   @override
   Future<void> close() async {
+    _closed = true;
     // One connection to Graph, kept open between requests and let go here.
     api.close();
   }

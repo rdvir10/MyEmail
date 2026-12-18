@@ -20,7 +20,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../data/imap/imap_mapping.dart';
 import '../../data/mail_engine.dart'
-    show ContactSyncNotice, ContactSyncStatus, SaysMeetingMailArrived;
+    show
+        ContactSyncNotice,
+        ContactSyncStatus,
+        HearsChangesElsewhere,
+        SaysMeetingMailArrived;
 import '../../state/contact_providers.dart'
     show contactSyncOnProvider, contactSyncStatusProvider;
 import '../settings/contact_sync_screen.dart'
@@ -402,6 +406,7 @@ class _AppShellState extends ConsumerState<AppShell>
       actionsDonePortName,
     );
     _pressesDone.listen((_) {
+      _changedElsewhere();
       if (!mounted || _away) return;
       ref.invalidate(messagesProvider);
       ref.invalidate(foldersProvider);
@@ -623,12 +628,23 @@ class _AppShellState extends ConsumerState<AppShell>
       backgroundPassDonePortName,
     );
     _passesDone.listen((_) {
+      _changedElsewhere();
       if (_away) return;
       _askAgain();
       // Just asked: the next of the app's own asks is a whole interval on,
       // not moments after this one.
       if (_asking != null) _keepAsking();
     });
+  }
+
+  /// The mailboxes changed in another isolate, said to the app's engine
+  /// whether or not the app is in front: a folder listing begun before is
+  /// not handed to an ask after; see HearsChangesElsewhere.
+  void _changedElsewhere() {
+    if (!mounted) return;
+    if (ref.read(mailEngineProvider) case final HearsChangesElsewhere hears) {
+      hears.changedElsewhere();
+    }
   }
 
   final _calendarsReadAgain = ReceivePort();

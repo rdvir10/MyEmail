@@ -20,6 +20,7 @@ import '../auth/microsoft_oauth.dart' show SignInUnreachable;
 import '../calendar/calendar_not_taken.dart';
 import '../imap/imap_mapping.dart' show htmlToText;
 import '../mail_engine.dart';
+import 'graph_log_path.dart';
 
 /// A thin client over the Microsoft Graph calendar: a call to put a meeting
 /// on the account's calendar with its attendees invited, one to ask where
@@ -1502,6 +1503,13 @@ class GraphCalendarApi {
       final response = await _authorised(build);
       final wait = _retryAfter(response);
       if (wait == null || attempt >= maxThrottleRetries) return response;
+      // Said, as the mail's are: waited out in silence, the calendar's
+      // share of a busy mailbox never showed in the log.
+      // Made again only to be named: not sent.
+      final asked = build();
+      debugPrint('[myemail] calendar: Microsoft asked for '
+          '${wait.inSeconds}s before trying again: '
+          '${asked.method} ${graphPathForLog(asked.url)}');
       await (sleep ?? _realSleep)(wait);
     }
   }

@@ -78,7 +78,8 @@ class CachedImapEngine
         SaysMeetingMailArrived,
         FindsByMessageId,
         ReadsMeetingRepeat,
-        ChangesOwnCopy {
+        ChangesOwnCopy,
+        HearsChangesElsewhere {
   CachedImapEngine({
     required this.accountStore,
     required this.credentialStore,
@@ -648,6 +649,38 @@ class CachedImapEngine
   static bool hearsNewMail(Account account) =>
       !(account.provider == MailProvider.outlook &&
           account.authMethod == AuthMethod.oauth);
+
+  /// [change], made to [accountId]'s mailbox other than through its
+  /// connection's own requests: a send, or a calendar's answer, change or
+  /// cancellation, which puts mail in Sent Items and may take the
+  /// invitation out of the Inbox. Said to the account's Microsoft
+  /// connection as it starts and as it ends, the connection read again at
+  /// the end in case one was made meanwhile; see GraphTransport
+  /// .listFolders.
+  Future<T> _changing<T>(String accountId, Future<T> Function() change) async {
+    _changedElsewhere(accountId);
+    try {
+      return await change();
+    } finally {
+      _changedElsewhere(accountId);
+    }
+  }
+
+  void _changedElsewhere(String accountId) {
+    if (_transports[accountId] case final GraphTransport t) {
+      t.api.changedElsewhere();
+    }
+  }
+
+  /// Every Microsoft account changed where this engine could not see: by
+  /// the background worker's pass, or a notification's button, in another
+  /// isolate. Told by the app as each says it is done.
+  @override
+  void changedElsewhere() {
+    for (final id in _transports.keys) {
+      _changedElsewhere(id);
+    }
+  }
 
   /// Let go of every account that is no longer in the account list.
   ///
@@ -1318,7 +1351,9 @@ class CachedImapEngine
         );
     // The account's calendar chooses the wire and asks for the token the
     // way that wire wants it; the engine's part is naming the account.
-    return _calendars.createMeeting(account, meeting);
+    // Invitations sent are mail in Sent Items.
+    return _changing(
+        account.id, () => _calendars.createMeeting(account, meeting));
   }
 
   @override
@@ -1571,14 +1606,17 @@ class CachedImapEngine
     TimeSpan? proposal,
     bool wholeSeries = false,
   }) =>
-      _calendars.respondToEvent(
-        _accountFor(event.accountId),
-        event,
-        response,
-        note: note,
-        send: send,
-        proposal: proposal,
-        wholeSeries: wholeSeries,
+      _changing(
+        event.accountId,
+        () => _calendars.respondToEvent(
+          _accountFor(event.accountId),
+          event,
+          response,
+          note: note,
+          send: send,
+          proposal: proposal,
+          wholeSeries: wholeSeries,
+        ),
       );
 
   @override
@@ -1595,8 +1633,11 @@ class CachedImapEngine
     EventChange change, {
     bool wholeSeries = false,
   }) =>
-      _calendars.updateEvent(_accountFor(event.accountId), event, change,
-          wholeSeries: wholeSeries);
+      _changing(
+          event.accountId,
+          () => _calendars.updateEvent(
+              _accountFor(event.accountId), event, change,
+              wholeSeries: wholeSeries));
 
   @override
   Future<void> cancelEvent(
@@ -1604,16 +1645,20 @@ class CachedImapEngine
     String note = '',
     bool wholeSeries = false,
   }) =>
-      _calendars.cancelEvent(_accountFor(event.accountId), event,
-          note: note, wholeSeries: wholeSeries);
+      _changing(
+          event.accountId,
+          () => _calendars.cancelEvent(_accountFor(event.accountId), event,
+              note: note, wholeSeries: wholeSeries));
 
   @override
   Future<void> removeEvent(
     CalendarEvent event, {
     bool wholeSeries = false,
   }) =>
-      _calendars.removeEvent(_accountFor(event.accountId), event,
-          wholeSeries: wholeSeries);
+      _changing(
+          event.accountId,
+          () => _calendars.removeEvent(_accountFor(event.accountId), event,
+              wholeSeries: wholeSeries));
 
   @override
   Future<void> forwardEvent(
@@ -1621,8 +1666,11 @@ class CachedImapEngine
     List<MailAddress> to, {
     String note = '',
   }) =>
-      _calendars.forwardEvent(_accountFor(event.accountId), event, to,
-          note: note);
+      _changing(
+          event.accountId,
+          () => _calendars.forwardEvent(_accountFor(event.accountId), event,
+              to,
+              note: note));
 
   // What a meeting's sheet asks (calendar ideas #44, #45): see
   // sheet_calendar.dart.
@@ -3649,18 +3697,13 @@ class CachedImapEngine
     Draft? draft,
     SendTiming? timing,
   }) async {
-    Future<void> server(Future<void> Function() send) async {
-      // A send puts a copy in Sent Items and may take the draft out of
-      // Drafts, by a route of its own: the listing that follows it must
-      // not be one begun before (see GraphTransport.listFolders).
-      final graph = _transports[account.id];
-      if (graph is GraphTransport) graph.api.changedElsewhere();
-      try {
-        return await (timing == null ? send() : timing.time('server', send));
-      } finally {
-        if (graph is GraphTransport) graph.api.changedElsewhere();
-      }
-    }
+    // A send puts a copy in Sent Items and may take the draft out of
+    // Drafts, by a route of its own: the listing that follows it must not
+    // be one begun before (see GraphTransport.listFolders).
+    Future<void> server(Future<void> Function() send) => _changing(
+          account.id,
+          () => timing == null ? send() : timing.time('server', send),
+        );
 
     final injected = senderFactory?.call(account, credentials);
     if (injected != null) return server(() => injected.send(message));

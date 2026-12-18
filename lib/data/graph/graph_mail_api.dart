@@ -16,6 +16,7 @@ import '../auth/microsoft_oauth.dart' show SignInUnreachable;
 import '../compose/mime_parts.dart' show bareContentId;
 import '../imap/imap_mapping.dart' show htmlToText;
 import '../mail_engine.dart';
+import 'graph_log_path.dart';
 
 /// A thin, typed client over the Microsoft Graph mail endpoints.
 ///
@@ -1328,7 +1329,11 @@ class GraphMailApi {
               },
             },
         ],
-      });
+        // A batch of questions alone, a sync's importance or files of
+        // several messages, changes nothing: counted as a change, it kept
+        // folder listings from being shared just as the mailbox was
+        // busiest.
+      }, reads: asking.every((i) => requests[i].method == 'GET'));
       final responses = json['responses'];
       final byId = {
         for (final entry in responses is List ? responses : const [])
@@ -1681,7 +1686,8 @@ class GraphMailApi {
         if (wait == null || !waitIfBusy || attempt >= maxThrottleRetries) {
           return response;
         }
-        await _waitOut(wait, '${request.method} ${request.url.path}');
+        await _waitOut(
+            wait, '${request.method} ${graphPathForLog(request.url)}');
       }
     } finally {
       if (changes) _changeMark++;

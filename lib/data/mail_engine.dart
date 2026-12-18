@@ -847,6 +847,16 @@ abstract interface class KeepsChangesForLater {
   Future<List<FailedChange>> takeFailedChanges();
 }
 
+/// An engine told that its mailboxes were changed where it could not see:
+/// by the background worker or a notification's button, each in an isolate
+/// of its own, filing, moving, sending. A Microsoft folder listing begun
+/// before then is not shared with an ask after it, and a folder it did not
+/// have is looked for again (see GraphTransport.listFolders). Not part of
+/// [MailEngine]: the sample engine has no listings to share.
+abstract interface class HearsChangesElsewhere {
+  void changedElsewhere();
+}
+
 /// An engine that says which snoozed messages it brought back, so the
 /// background can announce them: see `BackgroundSync.announceWoken`. Not
 /// part of [MailEngine]: the sample engine has nothing in the background.

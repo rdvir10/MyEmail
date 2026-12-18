@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:http/http.dart' as http;
 
 import '../../domain/mailbox_settings.dart';
@@ -7,6 +8,7 @@ import '../auth/microsoft_oauth.dart' show SignInUnreachable;
 import '../compose/reply_draft.dart' show asParagraphs;
 import '../imap/imap_mapping.dart' show htmlToText;
 import '../mail_engine.dart';
+import 'graph_log_path.dart';
 
 /// The mailbox's own settings on Microsoft Graph: Automatic Replies, and the
 /// Inbox rules. Its own client, as the calendar has: these are a consent of
@@ -258,6 +260,12 @@ class GraphSettingsApi {
       final seconds =
           int.tryParse(response.headers['retry-after']?.trim() ?? '') ?? 2;
       if (seconds > 30) return response;
+      // Said, as the mail's are: see GraphCalendarApi's.
+      // Made again only to be named: not sent.
+      final asked = build();
+      debugPrint('[myemail] settings: Microsoft asked for ${seconds}s before '
+          'trying again: '
+          '${asked.method} ${graphPathForLog(asked.url)}');
       await (sleep ?? _realSleep)(Duration(seconds: seconds));
     }
   }

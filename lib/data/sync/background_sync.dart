@@ -59,8 +59,10 @@ class BackgroundSync {
   /// each pass; the push worker, running beside it for hours, walked each
   /// Microsoft mailbox again every five minutes, and Microsoft allows an
   /// app only four requests at once on a mailbox, the app's and the
-  /// worker's together. A pass's own lists are five minutes apart, so
-  /// only the app's are this recent. The folders' mail is still synced
+  /// worker's together. A pass's own lists are mostly five minutes apart,
+  /// so a list this recent is mostly the app's. Where it is a pass's own
+  /// (push's full pass soon after another, when Gmail spoke), it is as
+  /// good: two minutes old either way. The folders' mail is still synced
   /// from the server; only the walk is spared.
   static const listedLately = Duration(minutes: 2);
 

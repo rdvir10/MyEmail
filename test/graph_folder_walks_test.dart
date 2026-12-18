@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart' as http_testing;
@@ -9,13 +10,16 @@ import 'package:myemail/data/auth/oauth_token.dart';
 import 'package:myemail/data/cache/cache_store.dart';
 import 'package:myemail/data/compose/graph_sender.dart';
 import 'package:myemail/data/credential_store.dart';
+import 'package:myemail/data/graph/graph_calendar_api.dart';
 import 'package:myemail/data/graph/graph_id_map.dart';
+import 'package:myemail/data/graph/graph_log_path.dart';
 import 'package:myemail/data/graph/graph_mail_api.dart';
 import 'package:myemail/data/graph/graph_transport.dart';
 import 'package:myemail/data/graph/well_known_folder_store.dart';
 import 'package:myemail/data/imap/cached_imap_engine.dart';
 import 'package:myemail/data/mail_engine.dart';
 import 'package:myemail/domain/account.dart';
+import 'package:myemail/domain/calendar_event.dart';
 import 'package:myemail/domain/draft.dart';
 import 'package:myemail/domain/mail_message.dart';
 
@@ -246,6 +250,234 @@ void main() {
 
     expect(server.walkRequests, 4, reason: 'walked again after the send');
   });
+
+  test('an ask after a change, waiting on a walk that fails, still walks, '
+      'and is answered', () async {
+    final t = transportFor(server);
+    server
+      ..hold()
+      ..refuseWalk = true;
+
+    final before = t.listFolders();
+    final beforeFails = expectLater(before, throwsA(isA<ConnectionFailed>()));
+    await server.walkArrived;
+    await t.createFolder('New');
+    final after = t.listFolders();
+    await settle();
+    server
+      ..refuseWalk = false
+      ..release();
+
+    await beforeFails;
+    expect([for (final f in await after) f.path], contains('New'));
+  });
+
+  test('each ask gets a list of its own, the one that began the walk too',
+      () async {
+    final t = transportFor(server);
+    server.hold();
+
+    // The first to ask empties its list as soon as it has it, before the
+    // second has been handed anything.
+    final first = t.listFolders().then((folders) => folders..clear());
+    final second = t.listFolders().then((folders) => folders..clear());
+    final third = t.listFolders();
+    await server.walkArrived;
+    server.release();
+
+    await first;
+    await second;
+    expect(await third, hasLength(3));
+  });
+
+  test('a walk begun while a change was on its way does not say a folder '
+      'is not there', () async {
+    // A mark sent, the walk begun, the mark answered: what the walk found
+    // may be from before the mark, so it is not taken as the last word.
+    final t = transportFor(server);
+    await t.listFolders();
+    server.holdPatch();
+    final mark = t.api.setRead('m-1', true);
+    await server.patchArrived;
+    await t.listFolders();
+    server.releasePatch();
+    await mark;
+    final walked = server.walkRequests;
+
+    await expectLater(t.selectFolder('Gone'), throwsStateError);
+    expect(server.walkRequests, walked + 2, reason: 'looked for again');
+  });
+
+  test('a batch of questions alone is not a change; one with a mark is',
+      () async {
+    final api = GraphMailApi(
+      accessToken: ({bool force = false}) async => 'token',
+      httpClient: http_testing.MockClient(server.handle),
+    );
+    final start = api.changeMark;
+
+    await api.batch(const [
+      GraphRequest('GET', '/me/messages/m-1/attachments'),
+      GraphRequest('GET', '/me/messages/m-2/attachments'),
+    ]);
+    expect(api.changeMark, start);
+
+    await api.batch([
+      const GraphRequest('GET', '/me/messages/m-1/attachments'),
+      GraphRequest.read('m-2', true),
+    ]);
+    expect(api.changeMark, isNot(start));
+  });
+
+  test('closed while an ask waits its turn: no walk on the closed '
+      'connection, and the ask fails', () async {
+    // The account removed, or signed in again, meanwhile. Walked anyway,
+    // it opened a connection never closed, and wrote the removed
+    // account's folder list back.
+    final t = transportFor(server);
+    server.hold();
+
+    final before = t.listFolders();
+    await server.walkArrived;
+    await t.createFolder('New');
+    final after = t.listFolders();
+    final afterFails = expectLater(after, throwsA(isA<ConnectionFailed>()));
+    await t.close();
+    server.release();
+    await before;
+    await afterFails;
+
+    expect(server.walkRequests, 2, reason: 'the first walk alone');
+    await expectLater(t.listFolders(), throwsA(isA<ConnectionFailed>()));
+    expect(server.walkRequests, 2);
+  });
+
+  test('a change to a calendar is a change to the mailbox', () async {
+    // An answer, a change or a cancellation puts mail in Sent Items, and
+    // Exchange may take the invitation out of the Inbox, by the calendar's
+    // own route rather than the mail connection's.
+    GraphTransport? graph;
+    final engine = CachedImapEngine(
+      accountStore: MemoryAccountStore(),
+      credentialStore: MemoryCredentialStore(),
+      cache: MemoryCacheStore(),
+      transportFactory: (_, _) => graph = transportFor(server),
+    );
+    final account = await engine.addOAuthAccount(
+      displayName: 'Hadco',
+      emailAddress: 'ron@hadco.example',
+      provider: MailProvider.outlook,
+      token: OAuthToken(
+        accessToken: 'access',
+        refreshToken: 'refresh',
+        expiresAt: DateTime.now().toUtc().add(const Duration(hours: 1)),
+      ),
+    );
+    await engine.loadFolders(account.id);
+    final mark = graph!.api.changeMark;
+
+    // Refused before anything is sent (not the organiser's to cancel), so
+    // no calendar is reached; the change is said all the same.
+    await expectLater(
+      engine.cancelEvent(CalendarEvent(
+        id: 'e-1',
+        accountId: account.id,
+        title: 'Thursday',
+        start: DateTime(2026, 12, 18, 10),
+        end: DateTime(2026, 12, 18, 11),
+        organizer: const MailAddress(email: 'dana@example.com'),
+      )),
+      throwsArgumentError,
+    );
+
+    expect(graph!.api.changeMark, isNot(mark));
+  });
+
+  test('the change the worker says it made is heard', () async {
+    GraphTransport? graph;
+    final engine = CachedImapEngine(
+      accountStore: MemoryAccountStore(),
+      credentialStore: MemoryCredentialStore(),
+      cache: MemoryCacheStore(),
+      transportFactory: (_, _) => graph = transportFor(server),
+    );
+    final account = await engine.addOAuthAccount(
+      displayName: 'Hadco',
+      emailAddress: 'ron@hadco.example',
+      provider: MailProvider.outlook,
+      token: OAuthToken(
+        accessToken: 'access',
+        refreshToken: 'refresh',
+        expiresAt: DateTime.now().toUtc().add(const Duration(hours: 1)),
+      ),
+    );
+    await engine.loadFolders(account.id);
+    final walked = server.walkRequests;
+
+    // Gone from the listing of a moment ago, but the worker has been
+    // filing: looked for again.
+    engine.changedElsewhere();
+    await expectLater(graph!.selectFolder('Gone'), throwsStateError);
+    expect(server.walkRequests, walked + 2);
+  });
+
+  test('the log names a request without its ids or mailbox', () {
+    expect(
+      graphPathForLog(Uri.parse('https://graph.microsoft.com/v1.0/me/'
+          'mailFolders/AAMkAGI2THVSAAA%3D/childFolders?%24top=100')),
+      '/v1.0/me/mailFolders/{id}/childFolders',
+    );
+    expect(
+      graphPathForLog(Uri.parse('https://graph.microsoft.com/v1.0/users/'
+          'shared%40hadco.example/messages/AQMkADAw-1/\$value')),
+      '/v1.0/users/{id}/messages/{id}/\$value',
+    );
+    expect(
+      graphPathForLog(Uri.parse('https://graph.microsoft.com/v1.0/me/'
+          'events/AAMkAD1=/microsoft.graph.cancel')),
+      '/v1.0/me/events/{id}/microsoft.graph.cancel',
+    );
+    expect(graphPathForLog(Uri.parse('https://graph.microsoft.com/v1.0/\$batch')),
+        '/v1.0/\$batch');
+  });
+
+  test('a throttle waited out is said without ids, the calendar\'s too',
+      () async {
+    // The next phone log is to show whether calendar requests are part of
+    // a burst, without a folder's, a message's or an event's id in it.
+    final said = <String>[];
+    final saying = debugPrint;
+    debugPrint = (String? message, {int? wrapWidth}) => said.add('$message');
+    addTearDown(() => debugPrint = saying);
+    var throttled = false;
+    http.Response answer(http.Request request) {
+      if (!throttled) {
+        throttled = true;
+        return http.Response('{}', 429, headers: const {'retry-after': '3'});
+      }
+      return request.method == 'DELETE'
+          ? http.Response('', 204)
+          : http.Response(jsonEncode(server.folders['f-inbox']), 200);
+    }
+
+    await GraphMailApi(
+      accessToken: ({bool force = false}) async => 'token',
+      httpClient: http_testing.MockClient((r) async => answer(r)),
+      sleep: (_) async {},
+    ).folder('AAMkInbox1=');
+    throttled = false;
+    await GraphCalendarApi(
+      accessToken: ({bool force = false}) async => 'token',
+      httpClient: http_testing.MockClient((r) async => answer(r)),
+      sleep: (_) async {},
+    ).deleteEvent('AAMkEvent2=');
+
+    expect(said, contains('[myemail] Microsoft asked for 3s before trying '
+        'again: GET /v1.0/me/mailFolders/{id}'));
+    expect(said, contains('[myemail] calendar: Microsoft asked for 3s '
+        'before trying again: DELETE /v1.0/me/events/{id}'));
+    expect(said.join(), isNot(contains('AAMk')));
+  });
 }
 
 /// One Microsoft mailbox, answering the walk, a folder asked for by id,
@@ -265,6 +497,19 @@ class _Mailbox {
 
   Completer<void>? _held;
   Completer<void> _arrived = Completer<void>();
+  Completer<void>? _patchHeld;
+  final Completer<void> _patchArrived = Completer<void>();
+
+  /// Hold the next PATCH until [releasePatch].
+  void holdPatch() => _patchHeld = Completer<void>();
+
+  void releasePatch() {
+    _patchHeld?.complete();
+    _patchHeld = null;
+  }
+
+  /// A PATCH has come in since [holdPatch].
+  Future<void> get patchArrived => _patchArrived.future;
 
   /// Hold walk requests until [release], each answered with the folders as
   /// they were when it came in.
@@ -358,7 +603,14 @@ class _Mailbox {
         ],
       });
     }
-    if (request.method == 'PATCH') return _json({});
+    if (request.method == 'PATCH') {
+      final held = _patchHeld;
+      if (held != null) {
+        if (!_patchArrived.isCompleted) _patchArrived.complete();
+        await held.future;
+      }
+      return _json({});
+    }
     return http.Response('{}', 404);
   }
 }
