@@ -69,8 +69,17 @@ void main() {
       final unread = c.read(folderIndexProvider)[kUnifiedInboxId]!.unreadCount;
       expect(unread, greaterThan(0), reason: 'the sample has unread mail');
 
-      expect(inAppBar(find.text('$unread')), findsOneWidget);
+      // The number is looked for inside its own tooltip: the calendar
+      // button beside it shows the day of the month, so on the day that
+      // matches the count the bar holds the number twice.
       expect(find.byTooltip('$unread unread'), findsOneWidget);
+      expect(
+        inAppBar(find.descendant(
+          of: find.byTooltip('$unread unread'),
+          matching: find.text('$unread'),
+        )),
+        findsOneWidget,
+      );
     });
   });
 
