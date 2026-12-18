@@ -2,12 +2,32 @@ import 'package:flutter/foundation.dart' show immutable;
 import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html_parser;
 
+/// How [ownWords] knew the earlier mail in a message, surest last.
+enum HistoryBy {
+  /// It found none.
+  nothing,
+
+  /// Lines with a `>` before them and nothing a mail program wrote over
+  /// them. Someone's own lines may begin so.
+  quotes,
+
+  /// A block of header lines in the text, "From:", "Sent:", "Subject:". A
+  /// memo begins with one, and what a form on a web site sends has one.
+  headers,
+
+  /// Something only a mail program writes: the place Outlook marks in
+  /// HTML, "Original Message", "Forwarded message", a quote in HTML, or
+  /// the line over a quote with an address or the time of day in it.
+  program,
+}
+
 /// What a message says itself, without the earlier mail quoted under it.
 @immutable
 class OwnWords {
   const OwnWords(
     this.text, {
     this.history = false,
+    this.by = HistoryBy.nothing,
     this.forwarded = false,
     this.earlier = '',
     this.whole = '',
@@ -20,6 +40,11 @@ class OwnWords {
   /// Whether earlier mail was found in the message, and left out.
   final bool history;
 
+  /// What it was known by: the surest of what was found. Only
+  /// [HistoryBy.program] is certain; by the others a message may only look
+  /// as if it had earlier mail in it.
+  final HistoryBy by;
+
   /// Whether what was left out was said to be a message passed on, not one
   /// answered. Outlook marks the two alike, so false does not mean it was
   /// not: the subject says so there (see [isForwardSubject]).
@@ -28,9 +53,8 @@ class OwnWords {
   /// The earlier mail itself, from where everything under it was left out:
   /// the message passed on or answered, as text, its header lines first.
   /// Empty where there was no such place, only quoted lines here and there.
-  /// For reading out a message passed on with little written above it, by
-  /// [wordsForCar] alone: it is as [ownWords] reads it, with the marks it
-  /// reads by still in.
+  /// For reading out a message passed on, by [wordsForCar] alone: it is as
+  /// [ownWords] reads it, with the marks it reads by still in.
   final String earlier;
 
   /// Everything the message has, the history too, as text. For a message
@@ -41,8 +65,7 @@ class OwnWords {
 
 /// The words of a message that are its own: [html] read where there is
 /// any, [text] otherwise, and the history under a reply or a forward left
-/// out. For reading a message aloud in the car, and for what the phone's
-/// AI is given to summarise.
+/// out. For reading a message aloud in the car.
 ///
 /// What counts as history:
 ///
@@ -88,7 +111,11 @@ OwnWords ownWords({required String text, String? html}) {
       .split('\n');
 
   final kept = <String>[];
-  var history = false;
+  var by = HistoryBy.nothing;
+  void found(HistoryBy how) {
+    if (how.index > by.index) by = how;
+  }
+
   var forwarded = false;
   // Where the earlier mail starts, once everything under is left out.
   var earlierFrom = -1;
@@ -96,23 +123,23 @@ OwnWords ownWords({required String text, String? html}) {
     final line = lines[i].trimRight();
     final bare = _bare(line);
     if (bare == _cutMark) {
-      history = true;
+      found(HistoryBy.program);
       earlierFrom = i + 1;
       break;
     }
     if (_forwardMark.hasMatch(bare)) {
-      history = true;
+      found(HistoryBy.program);
       forwarded = true;
       earlierFrom = i + 1;
       break;
     }
     if (_originalMark.hasMatch(bare)) {
-      history = true;
+      found(HistoryBy.program);
       earlierFrom = i + 1;
       break;
     }
     if (_headerBlockAt(lines, i)) {
-      history = true;
+      found(HistoryBy.headers);
       earlierFrom = i;
       break;
     }
@@ -122,10 +149,14 @@ OwnWords ownWords({required String text, String? html}) {
       while (next < lines.length && _bare(lines[next]).isEmpty) {
         next++;
       }
+      final whole = [
+        for (var j = i; j <= last; j++) _bare(lines[j]),
+      ].join(' ');
+      final aPrograms = _byAMailProgram.hasMatch(whole);
       // Quoted lines follow: they go one by one below, and words written
       // between them stay.
       if (next < lines.length && _isQuoted(lines[next])) {
-        history = true;
+        found(aPrograms ? HistoryBy.program : HistoryBy.quotes);
         i = last;
         continue;
       }
@@ -133,21 +164,27 @@ OwnWords ownWords({required String text, String? html}) {
       // HTML read as text leaves it, but only under a line a mail program
       // wrote. "On 3 March the customer wrote:" is the sender's, and so is
       // what follows it.
-      final whole = [
-        for (var j = i; j <= last; j++) _bare(lines[j]),
-      ].join(' ');
-      if (_byAMailProgram.hasMatch(whole)) {
-        history = true;
+      if (aPrograms) {
+        found(HistoryBy.program);
         earlierFrom = last + 1;
         break;
       }
     }
     if (_isQuoted(line)) {
-      history = true;
+      // A quote in HTML is a mail program's, and so is one in text whose
+      // own first line is the line such a program writes, as Apple Mail's
+      // is. Bare `>` lines may be anyone's.
+      final said = _bare(_unquoted(line));
+      found(read != null ||
+              (_byAMailProgram.hasMatch(said) &&
+                  _attribution.any((a) => a.hasMatch(said)))
+          ? HistoryBy.program
+          : HistoryBy.quotes);
       continue;
     }
     kept.add(line);
   }
+  final history = by != HistoryBy.nothing;
 
   // What a phone signs with, and the rule Outlook draws above the earlier
   // mail: neither is anything the sender said.
@@ -162,6 +199,7 @@ OwnWords ownWords({required String text, String? html}) {
   return OwnWords(
     _tidy(kept),
     history: history,
+    by: by,
     forwarded: forwarded,
     earlier: earlierFrom < 0
         ? ''
@@ -186,20 +224,33 @@ String _unquoted(String line) =>
     line.replaceFirst(RegExp(r'^\s*(?:>\s?)+'), '');
 
 /// Whether [subject] says its message was passed on: "Fw:", "Fwd:", and
-/// what Outlook and Gmail write in Hebrew, German and French.
-bool isForwardSubject(String subject) => _forwardSubject.hasMatch(subject);
+/// what Outlook and Gmail write in Hebrew, German and French. Past
+/// whatever a mail server put before it ([_subjectTags]).
+bool isForwardSubject(String subject) =>
+    _forwardSubject.hasMatch(subject.replaceFirst(_subjectTags, ''));
 
 final _forwardSubject = RegExp(
-  r'^\s*(fw|fwd|wg|tr|הועבר|העברה)\s*:',
+  r'^(fw|fwd|wg|tr|הועבר|העברה|העבר|מועבר)\s*:',
   caseSensitive: false,
 );
 
-/// Whether [subject] says its message is an answer: "Re:", and what
-/// Outlook writes in Hebrew, German and Swedish.
-bool isReplySubject(String subject) => _replySubject.hasMatch(subject);
+/// Whether [subject] says its message is an answer: "Re:", "Re[2]:", and
+/// what Outlook writes in Hebrew, German, Dutch, Italian, Portuguese and
+/// Swedish. Past whatever a mail server put before it ([_subjectTags]).
+bool isReplySubject(String subject) =>
+    _replySubject.hasMatch(subject.replaceFirst(_subjectTags, ''));
 
 final _replySubject = RegExp(
-  r'^\s*(re|aw|sv|תגובה|השב)\s*:',
+  r'^(re(?:\[\d+\])?|aw|sv|antw|r|res|תגובה|תשובה|השב)\s*:',
+  caseSensitive: false,
+);
+
+/// What a company's mail server writes before a subject, and a mailing
+/// list: "[EXTERNAL]", "[Sales]", "EXTERNAL:", "*EXT*", any number of them.
+/// "[EXTERNAL] RE: Order" is an answer all the same.
+final _subjectTags = RegExp(
+  r'^(?:\s*(?:\[[^\]]{0,40}\]|\*{1,3}[^*]{1,30}\*{1,3}|'
+  r'(?:external|extern|ext|caution|warning|spam|חיצוני)\b\s*[:\-–]?))*\s*',
   caseSensitive: false,
 );
 
@@ -431,10 +482,11 @@ String _readHtml(String html) {
     final style = node.attributes['style'] ?? '';
     // What a newsletter hides to show in the list's second line.
     if (_hidden.hasMatch(style)) return;
-    if (_earlierMailIds.contains(node.id) ||
+    final marked = _earlierMailIds.contains(node.id) ||
         node.classes.any(_earlierMailClasses.contains) ||
         (_outlookRule.hasMatch(style) &&
-            RegExp(r'^\s*\S{1,14}\s*:').hasMatch(node.text))) {
+            RegExp(r'^\s*\S{1,14}\s*:').hasMatch(node.text));
+    if (marked) {
       out.endLine();
       out.write('$_cutMark\n');
     }
@@ -462,6 +514,14 @@ String _readHtml(String html) {
       walk(child, out, pre: pre || tag == 'pre');
     }
     if (isBlock) out.endLine();
+    // The headers over the earlier mail are in the element Outlook marks,
+    // and the mail itself comes straight after it. An empty line between
+    // them, as plain text has one: a message passed on that begins "Order
+    // no: 12345" is told from its headers by it.
+    if (marked) {
+      out.endLine();
+      out.write('\n');
+    }
     // Cells of a row side by side, not run together.
     if (tag == 'td' || tag == 'th') out.write(' ');
   }
@@ -530,17 +590,20 @@ const carParts = 4;
 /// of [carPartLength] at most, cut at the end of a paragraph or a sentence
 /// where there is one, and never more than [carParts].
 ///
-/// A message passed on with nothing written above it, or a few words
-/// (fewer than [shortNote]), is sent to be read: what was written, then
-/// "Forwarded message, from Dana Levi:" and that message's own words, its
-/// own history left out as this one's is. Under a real message of the
-/// sender's, the one passed on is not read.
+/// A message passed on is sent to be read: what the sender wrote above it,
+/// if anything, then "Forwarded message, from Dana Levi:" and that
+/// message's own words, its own history left out as this one's is.
+/// However much was written above: a signature and a legal notice are
+/// words too, and what was passed on is why it was sent.
 ///
 /// A message with nothing of its own says which: an answer with only the
-/// earlier mail in it, or no text at all. One that only looks so, a memo
-/// that begins "From:", "Date:", "Subject:" under a subject that is no
-/// answer's, is read whole. Addresses of web pages are read as "link": one
-/// spelt out is a minute of noise.
+/// earlier mail in it, or no text at all. That it is only earlier mail is
+/// said where a mail program marked it ([HistoryBy.program]) or the
+/// subject is an answer's. Otherwise the message may only look so, and is
+/// read whole: a memo that begins "From:", "Date:", "Subject:", a web
+/// form's "New enquiry received:" over such lines, lines someone began
+/// with `>`. Addresses of web pages are read as "link": one spelt out is a
+/// minute of noise.
 List<String> wordsForCar({
   required String subject,
   String? text,
@@ -564,10 +627,15 @@ List<String> wordsForCar({
     final own = ownWords(text: text ?? '', html: html);
     final words = _forSpeech(own.text);
     final passedOn = own.forwarded || (own.history && isForwardSubject(topic));
-    final forwarded = passedOn &&
-            words.split(RegExp(r'\s+')).length < shortNote
-        ? _passedOn(own.earlier)
-        : null;
+    final forwarded = passedOn ? _passedOn(own.earlier) : null;
+    // Whether what looks like earlier mail may be the message itself:
+    // nothing a mail program wrote says it is earlier, and the subject is
+    // not an answer's.
+    final mayBeTheMessage = own.history &&
+        own.by != HistoryBy.program &&
+        !passedOn &&
+        !isReplySubject(topic);
+    final whole = mayBeTheMessage ? _forSpeech(own.whole) : '';
     if (forwarded != null && forwarded.words.isNotEmpty) {
       final lead = forwarded.from.isEmpty
           ? 'Forwarded message:'
@@ -576,6 +644,11 @@ List<String> wordsForCar({
         if (words.isNotEmpty) words,
         '$lead\n${forwarded.words}',
       ].join('\n\n');
+    } else if (own.by == HistoryBy.headers && whole.isNotEmpty) {
+      // A line or two over a block of headers, or nothing over it, under a
+      // subject that is neither an answer's nor a forward's: a memo, or
+      // what a form on a web site sends. All of it is the message.
+      said = whole;
     } else if (words.isNotEmpty) {
       said = words;
     } else if (passedOn) {
@@ -583,10 +656,6 @@ List<String> wordsForCar({
     } else if (!own.history) {
       said = 'This message has no text.';
     } else {
-      // Nothing above where the earlier mail seemed to start. Under an
-      // answer's subject that is what it is; under any other the message
-      // only looks like one, and is read.
-      final whole = isReplySubject(topic) ? '' : _forSpeech(own.whole);
       said = whole.isNotEmpty
           ? whole
           : 'Nothing new is written in this message, only the earlier ones.';
@@ -595,15 +664,20 @@ List<String> wordsForCar({
   return partsForCar(said.isEmpty ? topic : '$topic\n\n$said');
 }
 
-/// The fewest words above a message passed on that are a message of the
-/// sender's own, under which the one passed on is not read out. Fewer are
-/// a note on it, "FYI" or "Can you look at this?", a signature included.
-const shortNote = 30;
-
 /// A header line over a message passed on: a word or two, a colon, and
 /// what it says. In any language, since the place was found by a mark.
 final _headerLine = RegExp(
   r'^[^\s:>]{1,14}(?:\s[^\s:]{1,14})?\s*:(?:\s|$)',
+);
+
+/// The header lines mail programs write over a message passed on, in the
+/// languages [_headerBlockAt] knows.
+final _knownHeader = RegExp(
+  r'^(?:From|Sent|Date|To|Cc|Bcc|Subject|Reply-To|Importance|Attachments|'
+  r'מאת|נשלח|תאריך|אל|עותק|נושא|Von|Gesendet|Datum|An|Betreff|De|Envoyé|À|'
+  r'Objet|Enviado(?: el)?|Enviada em|Fecha|Para|Asunto|Assunto|Da|Inviato|'
+  r'A|Oggetto|Data|Van|Verzonden|Aan|Onderwerp|Kopie)\s*:',
+  caseSensitive: false,
 );
 
 /// The message passed on in [earlier] (see [OwnWords.earlier]): who it was
@@ -625,11 +699,19 @@ final _headerLine = RegExp(
   }
   var from = '';
   var headers = 0;
+  var subjectPassed = false;
   while (at < lines.length && headers < 10) {
     final bare = _bare(lines[at]);
     // A long list of names folded onto the next line.
-    final folded = headers > 0 && lines[at].startsWith(RegExp(r'[ \t]'));
-    if (!_headerLine.hasMatch(bare) && !(folded && bare.isNotEmpty)) break;
+    final folded = headers > 0 &&
+        bare.isNotEmpty &&
+        lines[at].startsWith(RegExp(r'[ \t]'));
+    if (!_headerLine.hasMatch(bare) && !folded) break;
+    // HTML read as text has no empty line under Outlook's headers where
+    // nothing marked them, so past the subject only a line known to be a
+    // header is one: "Order no: 12345" and "Dear Dana:" are the message.
+    if (subjectPassed && !folded && !_knownHeader.hasMatch(bare)) break;
+    if (_headerSubject.hasMatch(bare)) subjectPassed = true;
     if (from.isEmpty && _headerFrom.hasMatch(bare)) {
       from = bare
           .substring(bare.indexOf(':') + 1)
@@ -653,6 +735,13 @@ final _marksInLine = RegExp(
   r'(?:^|\s)[-_]{2,}\s*(?:Original Message|Forwarded [Mm]essage)\s*[-_]{2,}',
 );
 final _fromInLine = RegExp(r'(?:^|\s)(?:From|מאת):\s');
+final _sentInLine = RegExp(
+  r'\s(?:Sent|נשלח):\s(?:'
+  r'(?=.{0,60}?\b\d{1,2}:\d{2}\b).{0,40}?(?:\b(?:Mon|Tue|Wed|Thu|Fri|Sat|'
+  r'Sun|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\b|יום |'
+  r'ינואר|פברואר|מרץ|מרס|אפריל|מאי|יוני|יולי|אוגוסט|ספטמבר|אוקטובר|נובמבר|'
+  r'דצמבר)|.{1,120}?\s(?:To|אל):\s)',
+);
 final _onInLine = RegExp(r'(?:^|\s)On\s');
 
 /// Where the earlier mail starts in a preview, which has no line ends: the
@@ -664,9 +753,11 @@ int _historyInLine(String preview) {
   int sooner(int found) => at < 0 || found < at ? found : at;
 
   // "From:" with both "Sent:" or "Date:" and "Subject:" after it, or,
-  // since a preview often ends before the subject, with "Sent:" and the
-  // time of day. Without them, "From: Shanghai port To: Haifa Date: 12
-  // Jan" is a shipment.
+  // since a preview often ends before the subject, with "Sent:" and a
+  // date as Outlook writes one, the day or the month by name and the time
+  // of day, or "To:" after it. Without them, "From: Shanghai port To:
+  // Haifa Date: 12 Jan" is a shipment, and "From: 03-5551234 Sent:
+  // 17/12/2026 10:03 Pages: 2" a fax.
   for (final from in _fromInLine.allMatches(preview)) {
     final after = preview.substring(
       from.end,
@@ -674,8 +765,7 @@ int _historyInLine(String preview) {
     );
     final dated = RegExp(r'\s(?:Sent|Date|נשלח|תאריך):\s').hasMatch(after) &&
         RegExp(r'\s(?:Subject|נושא):').hasMatch(after);
-    final sent = RegExp(r'\s(?:Sent|נשלח):\s.{0,60}?\b\d{1,2}:\d{2}\b');
-    if (dated || sent.hasMatch(after)) {
+    if (dated || _sentInLine.hasMatch(after)) {
       at = sooner(from.start);
       break;
     }

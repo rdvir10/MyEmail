@@ -319,24 +319,106 @@ void main() {
       ]);
     });
 
-    test('under a message of the sender\'s own it is not read', () {
-      // Thirty words and more are a message, not a note on one.
-      final message = List.filled(shortNote, 'word').join(' ');
+    test('however much is written above it, a signature and a legal '
+        'notice included, it is read after that', () {
+      final above = 'FYI.\n\nRon Dvir\nHead of Things, Hadco\n\n'
+          '${List.filled(60, 'confidential').join(' ')}';
       expect(
         wordsForCar(
           subject: 'Fwd: Numbers',
-          text: withAWord.replaceFirst('FYI, for Monday.', message),
+          text: withAWord.replaceFirst('FYI, for Monday.', above),
         ),
-        ['Fwd: Numbers\n\n$message'],
+        [
+          'Fwd: Numbers\n\n$above\n\n'
+              'Forwarded message, from Dana Levi:\nHere are the numbers.',
+        ],
       );
-      final note = List.filled(shortNote - 1, 'word').join(' ');
+    });
+
+    test('under a subject a mail server has tagged, and in Hebrew', () {
+      const body = 'FYI\n'
+          '\n'
+          'From: Dana Levi <dana@example.com>\n'
+          'Sent: Thursday, October 22, 2026 10:00 AM\n'
+          'To: Ron <ron@example.com>\n'
+          'Subject: Order\n'
+          '\n'
+          'Here is the order.\n';
+      for (final subject in [
+        '[EXTERNAL] FW: Order',
+        'EXTERNAL: Fwd: Order',
+        'העבר: Order',
+        'מועבר: Order',
+      ]) {
+        expect(
+          wordsForCar(subject: subject, text: body),
+          [
+            '$subject\n\nFYI\n\nForwarded message, from Dana Levi:\n'
+                'Here is the order.',
+          ],
+          reason: subject,
+        );
+      }
+    });
+
+    test('a message passed on that begins with lines like headers of its '
+        'own: only the mail program\'s headers are left out', () {
+      const order = 'Order no: 12345\nCustomer: Hadco\n'
+          'Quantity: 500 units\nDelivery: 3 January\n'
+          'Thank you for your order.';
+      String headers(String from, String subject) =>
+          '<p class="MsoNormal"><b>$from:</b> The Shop &lt;shop@example.com'
+          '&gt;<br><b>Sent:</b> Thursday, October 22, 2026 10:00 AM<br>'
+          '<b>To:</b> Ron<br><b>$subject:</b> Your order<o:p></o:p></p>';
+      const body = '<p class="MsoNormal">Order no: 12345</p>'
+          '<p class="MsoNormal">Customer: Hadco</p>'
+          '<p class="MsoNormal">Quantity: 500 units</p>'
+          '<p class="MsoNormal">Delivery: 3 January</p>'
+          '<p class="MsoNormal">Thank you for your order.</p>';
+      const rule = 'border:none;border-top:solid #E1E1E1 1.0pt;'
+          'padding:3.0pt 0in 0in 0in';
+      // Outlook for Windows, where the headers are in the element it marks.
       expect(
         wordsForCar(
-          subject: 'Fwd: Numbers',
-          text: withAWord.replaceFirst('FYI, for Monday.', note),
-        ).single,
-        endsWith('Forwarded message, from Dana Levi:\nHere are the numbers.'),
+          subject: 'FW: Your order',
+          text: '',
+          html: '<div><div style="$rule">${headers('From', 'Subject')}'
+              '</div></div>$body',
+        ),
+        ['FW: Your order\n\nForwarded message, from The Shop:\n$order'],
       );
+      // The same in Swedish, where no header is known by its word.
+      expect(
+        wordsForCar(
+          subject: 'FW: Your order',
+          text: '',
+          html: '<div><div style="$rule">${headers('Från', 'Ämne')}'
+              '</div></div>$body',
+        ),
+        ['FW: Your order\n\nForwarded message:\n$order'],
+      );
+      // And with nothing marked: no empty line under the headers, so by
+      // what comes after the subject.
+      expect(
+        wordsForCar(
+          subject: 'FW: Your order',
+          text: '',
+          html: '<div>${headers('From', 'Subject')}</div>$body',
+        ),
+        ['FW: Your order\n\nForwarded message, from The Shop:\n$order'],
+      );
+      for (final first in ['Update: we shipped today.', 'Dear Dana:']) {
+        expect(
+          wordsForCar(
+            subject: 'FW: Your order',
+            text: '',
+            html: '<div>${headers('From', 'Subject')}</div>'
+                '<p>$first</p><p>More soon.</p>',
+          ).single,
+          endsWith('from The Shop:\n$first\nMore soon.'),
+          reason: first,
+        );
+      }
     });
 
     test('its own history is left out, as this message\'s is', () {
@@ -469,7 +551,193 @@ void main() {
     });
   });
 
+  group('an answer with nothing written in it says so', () {
+    const said = 'Nothing new is written in this message, only the '
+        'earlier ones.';
+    const outlook = '<html><body><div class="WordSection1">'
+        '<p class="MsoNormal"><o:p>&nbsp;</o:p></p>'
+        '<div><div style="border:none;border-top:solid #E1E1E1 1.0pt;'
+        'padding:3.0pt 0in 0in 0in"><p class="MsoNormal"><b>From:</b> '
+        'Dana Levi &lt;dana@example.com&gt;<br><b>Sent:</b> Thursday, '
+        'October 22, 2026 10:00 AM<br><b>To:</b> Ron<br><b>Subject:</b> '
+        'Order<o:p></o:p></p></div></div>'
+        '<p class="MsoNormal">Can you confirm the order?<o:p></o:p></p>'
+        '</div></body></html>';
+
+    test('from Outlook, whatever its subject: the place is marked', () {
+      expect(ownWords(text: '', html: outlook).by, HistoryBy.program);
+      for (final subject in [
+        'RE: Order',
+        '[EXTERNAL] RE: Order',
+        'תשובה: הזמנה',
+        'Order',
+      ]) {
+        expect(
+          wordsForCar(subject: subject, text: '', html: outlook),
+          ['$subject\n\n$said'],
+          reason: subject,
+        );
+      }
+    });
+
+    test('from an iPhone with only a picture, under a subject with no '
+        '"Re:": the quote is a mail program\'s', () {
+      const html = '<div dir="ltr"></div><div><br></div>'
+          '<div>Sent from my iPhone</div><div dir="ltr"><br>'
+          '<blockquote type="cite">On 14 Dec 2026, at 10:03, Dana '
+          '&lt;d@x.com&gt; wrote:<br><br></blockquote></div>'
+          '<blockquote type="cite"><div dir="ltr">Can you send photos?'
+          '</div></blockquote>';
+      expect(
+        wordsForCar(subject: 'Photos', text: '', html: html),
+        ['Photos\n\n$said'],
+      );
+      // A quote in HTML is a mail program's whatever is written over it.
+      const gmail = '<div>On 14 Dec 2026, Dana wrote:</div>'
+          '<blockquote class="gmail_quote">Can you send photos?'
+          '</blockquote>';
+      expect(ownWords(text: '', html: gmail).by, HistoryBy.program);
+      expect(
+        wordsForCar(subject: 'Photos', text: '', html: gmail),
+        ['Photos\n\n$said'],
+      );
+      // The same as text, the line inside the quote and over it.
+      for (final text in [
+        'Sent from my iPhone\n\n'
+            '> On 14 Dec 2026, at 10:03, Dana <d@x.com> wrote:\n'
+            '> \n> Can you send photos?\n',
+        'Sent from my iPhone\n\n'
+            'On 14 Dec 2026, at 10:03, Dana <d@x.com> wrote:\n\n'
+            '> Can you send photos?\n',
+        'Sent from my iPhone\n\n'
+            'On 14 Dec 2026, at 10:03, Dana <d@x.com> wrote:\n\n'
+            'Can you send photos?\n',
+        '-----Original Message-----\nFrom: Dana\n\nCan you send photos?\n',
+      ]) {
+        expect(ownWords(text: text).by, HistoryBy.program, reason: text);
+        expect(
+          wordsForCar(subject: 'Photos', text: text),
+          ['Photos\n\n$said'],
+          reason: text,
+        );
+      }
+    });
+
+    test('in plain text with only a block of headers to go by: under a '
+        'subject that is an answer\'s, however it is written', () {
+      const text = '\n'
+          'From: Dana Levi <dana@example.com>\n'
+          'Sent: Thursday, October 22, 2026 10:00 AM\n'
+          'To: Ron <ron@example.com>\n'
+          'Subject: Order\n'
+          '\n'
+          'Can you confirm the order?\n';
+      expect(ownWords(text: text).by, HistoryBy.headers);
+      for (final subject in [
+        'RE: Order',
+        '[EXTERNAL] RE: Order',
+        'EXTERNAL: Re: Order',
+        '[Sales] [EXT] RE: Order',
+        '*EXTERNAL* re: Order',
+        'Re[2]: Order',
+        'תשובה: הזמנה',
+        'Antw: Order',
+        'R: Order',
+        'RES: Order',
+      ]) {
+        expect(isReplySubject(subject), isTrue, reason: subject);
+        expect(
+          wordsForCar(subject: subject, text: text),
+          ['$subject\n\n$said'],
+          reason: subject,
+        );
+      }
+      for (final subject in [
+        'Order',
+        '[EXTERNAL] Order',
+        'Regarding: Order',
+        'Results: Order',
+        'Fw: Order',
+      ]) {
+        expect(isReplySubject(subject), isFalse, reason: subject);
+      }
+      for (final subject in [
+        'FW: Order',
+        '[EXTERNAL] FW: Order',
+        'External - Fwd: Order',
+        'העבר: הזמנה',
+        'מועבר: הזמנה',
+      ]) {
+        expect(isForwardSubject(subject), isTrue, reason: subject);
+      }
+      for (final subject in ['Order', 'Re: Fwd: Order', '[FW] Order']) {
+        expect(isForwardSubject(subject), isFalse, reason: subject);
+      }
+    });
+
+    test('but lines that only begin with ">" are read, under a subject '
+        'that is no answer\'s', () {
+      const text = '> First line of what was pasted\n> Second line\n';
+      expect(ownWords(text: text).by, HistoryBy.quotes);
+      expect(
+        wordsForCar(subject: 'Notes', text: text),
+        ['Notes\n\nFirst line of what was pasted\nSecond line'],
+      );
+      expect(
+        wordsForCar(subject: 'Re: Notes', text: text),
+        ['Re: Notes\n\n$said'],
+      );
+    });
+  });
+
   group('what only looks like earlier mail is read', () {
+    test('a line over a block of headers, as a web form\'s mail has it',
+        () {
+      const text = 'New enquiry received:\n'
+          'From: John\n'
+          'Date: 17 Dec\n'
+          'Subject: Quote\n'
+          'Message: I need 500 units';
+      expect(
+        wordsForCar(subject: 'Web site enquiry', text: text),
+        ['Web site enquiry\n\n$text'],
+      );
+      // Under an answer's subject the line is the answer and the block
+      // the earlier mail, as Outlook writes a reply in plain text.
+      expect(
+        wordsForCar(subject: 'RE: Quote', text: text),
+        ['RE: Quote\n\nNew enquiry received:'],
+      );
+    });
+
+    test('a fax\'s and a report\'s From and Sent, in the list\'s few '
+        'words', () {
+      for (final preview in [
+        'Fax received From: 03-5551234 Sent: 17/12/2026 10:03 Pages: 2',
+        'Report From: the warehouse team. Sent: 40 boxes at 10:30 today',
+      ]) {
+        expect(
+          wordsForCar(subject: 'Today', preview: preview).single,
+          startsWith('Today\n\n$preview'),
+          reason: preview,
+        );
+      }
+      // Outlook's own, cut off before its subject, still goes: by the
+      // name of the day or the month, or by "To:" after it.
+      for (final preview in [
+        'Done. From: Dana Levi Sent: Thursday, October 22, 2026 10:00 AM',
+        'Done. From: Dana Levi Sent: 22 October 2026 10:00',
+        'Done. From: Dana Levi Sent: Thu 22/10/2026 10:00',
+        'Done. From: Dana Levi Sent: 22/10/2026 10:00 To: Ron',
+      ]) {
+        expect(
+          wordsForCar(subject: 'RE: Numbers', preview: preview),
+          ['RE: Numbers\n\nDone.'],
+          reason: preview,
+        );
+      }
+    });
+
     test('a shipment\'s From, To and Date', () {
       const text = 'Your shipment details:\n'
           'From: Shanghai\n'
