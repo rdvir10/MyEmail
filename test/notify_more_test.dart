@@ -333,6 +333,15 @@ void main() {
       expect(tester.widget<SwitchListTile>(car).value, isTrue,
           reason: 'on from the start');
       expect(find.text('In the car, a reply goes to'), findsOneWidget);
+      // What Android Auto needs switched on before it takes anything from
+      // an app that is not from the Play Store.
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('car-unknown-sources')),
+          matching: find.textContaining('"Unknown sources"'),
+        ),
+        findsOneWidget,
+      );
       expect(find.text('The sender'), findsOneWidget);
       expect(find.text('Everyone'), findsOneWidget);
       expect((await state.readPrefs()).carReplyAll, isFalse);
@@ -350,6 +359,7 @@ void main() {
       expect((await state.readPrefs()).car, isFalse);
       expect(find.text('In the car, a reply goes to'), findsNothing);
       expect(find.byKey(const ValueKey('car-reply-everyone')), findsNothing);
+      expect(find.byKey(const ValueKey('car-unknown-sources')), findsNothing);
       await tester.tap(car);
       await tester.pumpAndSettle();
       expect((await state.readPrefs()).car, isTrue);

@@ -651,64 +651,83 @@ class AndroidMailNotifier implements MailNotifier {
     await _notePosting(groupKey);
 
     for (final n in notifications) {
-      final car = n.car;
-      await _plugin.show(
-        id: n.id,
-        title: n.title,
-        body: n.body,
-        payload: n.payload,
-        notificationDetails: NotificationDetails(
-          android: AndroidNotificationDetails(
-            channelId,
-            channelName,
-            groupKey: groupKey,
-            // The message id, which Android hands back in the list of what
-            // is showing and which nothing else there carries: how a
-            // message's notification is found again to be taken down.
-            tag: n.payload,
-            importance: Importance.high,
-            priority: Priority.high,
-            // For the car, a message: Android's cars show and read out
-            // only what says it is one, and Android Auto's own rule is
-            // not written down anywhere, so it is given what a text has.
-            category: car == null
-                ? AndroidNotificationCategory.email
-                : AndroidNotificationCategory.message,
-            // In a meeting, for an account quiet in meetings: this one row
-            // goes up without a sound, a vibration or a pop-up, on the same
-            // channel (Android's setSilent, which makes it a child that
-            // leaves the alerting to its summary, and the summary never
-            // alerts: see groupAlertBehavior below).
-            silent: n.silent,
-            // Meeting mail wears the calendar, as the reminders do; the
-            // rest the envelope set in ensureReady.
-            icon: n.meeting ? calendarIcon : null,
-            actions: newMailActions(invitation: n.invitation, car: car),
-            when: n.when.millisecondsSinceEpoch,
-            color: Color(account.colorValue),
-            // Meeting mail has a calendar on the account's colour, as a
-            // reminder has; the rest the app's dart.
-            largeIcon:
-                await _badgeFor(account.colorValue, calendar: n.meeting),
-            // The account under the sender, where the other form's
-            // summaryText puts it: a conversation has no line of its own
-            // for it.
-            subText: car == null ? null : account.displayName,
-            styleInformation: car == null
-                // The subject and preview are two lines and will be cut off
-                // otherwise; expanding the notification should show the
-                // whole thing, which is often the entire message.
-                ? BigTextStyleInformation(
-                    n.body,
-                    contentTitle: n.title,
-                    // The account by the name it has in the app, on the
-                    // line under the sender: an address was cut short there.
-                    summaryText: account.displayName,
-                  )
-                : carConversation(n, car),
-          ),
-        ),
-      );
+      // In the form [car] asks for: the car's, or with none the phone's.
+      Future<void> show(CarForm? car) async => _plugin.show(
+            id: n.id,
+            title: n.title,
+            body: n.body,
+            payload: n.payload,
+            notificationDetails: NotificationDetails(
+              android: AndroidNotificationDetails(
+                channelId,
+                channelName,
+                groupKey: groupKey,
+                // The message id, which Android hands back in the list of
+                // what is showing and which nothing else there carries: how
+                // a message's notification is found again to be taken down.
+                tag: n.payload,
+                importance: Importance.high,
+                priority: Priority.high,
+                // For the car, a message: Android's cars show and read out
+                // only what says it is one, and Android Auto's own rule is
+                // not written down anywhere, so it is given what a text
+                // has.
+                category: car == null
+                    ? AndroidNotificationCategory.email
+                    : AndroidNotificationCategory.message,
+                // In a meeting, for an account quiet in meetings: this one
+                // row goes up without a sound, a vibration or a pop-up, on
+                // the same channel (Android's setSilent, which makes it a
+                // child that leaves the alerting to its summary, and the
+                // summary never alerts: see groupAlertBehavior below).
+                silent: n.silent,
+                // Meeting mail wears the calendar, as the reminders do; the
+                // rest the envelope set in ensureReady.
+                icon: n.meeting ? calendarIcon : null,
+                actions: newMailActions(invitation: n.invitation, car: car),
+                when: n.when.millisecondsSinceEpoch,
+                color: Color(account.colorValue),
+                // Meeting mail has a calendar on the account's colour, as a
+                // reminder has; the rest the app's dart.
+                largeIcon:
+                    await _badgeFor(account.colorValue, calendar: n.meeting),
+                // The account under the sender, where the other form's
+                // summaryText puts it: a conversation has no line of its
+                // own for it.
+                subText: car == null ? null : account.displayName,
+                styleInformation: car == null
+                    // The subject and preview are two lines and will be cut
+                    // off otherwise; expanding the notification should show
+                    // the whole thing, which is often the entire message.
+                    ? BigTextStyleInformation(
+                        n.body,
+                        contentTitle: n.title,
+                        // The account by the name it has in the app, on the
+                        // line under the sender: an address was cut short
+                        // there.
+                        summaryText: account.displayName,
+                      )
+                    : carConversation(n, car),
+              ),
+            ),
+          );
+
+      if (n.car == null) {
+        await show(null);
+        continue;
+      }
+      try {
+        await show(n.car);
+      } catch (e) {
+        // The car's form is new, and what one phone's Android makes of it
+        // is not known for every phone. The folder's mark has moved by
+        // now, so a row not posted is a message never announced: it goes
+        // up as it would out of the car. The error's kind alone, since
+        // its text may carry the message's.
+        debugPrint('[myemail] car: a message not posted in its form: '
+            '${e.runtimeType}');
+        await show(null);
+      }
     }
 
     // The summary carries no payload: tapping it opens the app, and which
@@ -853,7 +872,14 @@ class AndroidMailNotifier implements MailNotifier {
       const Person(name: 'You'),
       groupConversation: false,
       messages: [
-        for (final part in car.parts) Message(part, n.when, sender),
+        // A millisecond apart, in order: Android sorts a conversation by
+        // time, and parts of one moment could change places.
+        for (var i = 0; i < car.parts.length; i++)
+          Message(
+            car.parts[i],
+            n.when.add(Duration(milliseconds: i)),
+            sender,
+          ),
       ],
     );
   }

@@ -983,6 +983,35 @@ void main() {
             reason: 'mail is new to one pass only');
       });
 
+      test('in the car, an invitation opened to see what it is is not '
+          'opened again to be read out, new or back from a snooze',
+          () async {
+        await pass();
+        engine.arrive(2, ics('REQUEST'));
+        notifier.car = true;
+
+        await pass();
+
+        expect(notifier.posted.single.invitation, isTrue);
+        expect(notifier.posted.single.car, isNotNull);
+        expect(engine.opened, ['a:INBOX#2']);
+
+        // Back from a snooze, where it is read for the car first.
+        engine.opened.clear();
+        notifier.batches.clear();
+        final posted = await BackgroundSync(
+          engine: engine,
+          notifier: notifier,
+          state: state,
+          clock: () => now,
+        ).announceWoken(['a:INBOX#2']);
+
+        expect(posted, 1);
+        expect(notifier.posted.single.invitation, isTrue);
+        expect(notifier.posted.single.car, isNotNull);
+        expect(engine.opened, ['a:INBOX#2']);
+      });
+
       test('meeting mail that is not announced is not opened to see what '
           'it is, and its calendar is read all the same', () async {
         await pass();
@@ -1110,6 +1139,10 @@ class _PassEngine extends Fake implements MailEngine {
   @override
   Future<MailMessage?> cachedMessage(String messageId) async =>
       inbox.where((m) => m.id == messageId).firstOrNull;
+
+  @override
+  Future<List<MailFolder>> cachedFolders(String accountId) =>
+      loadFolders(accountId);
 
   /// Each message whose body was asked for, in order.
   final List<String> opened = [];

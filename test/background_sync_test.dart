@@ -526,6 +526,30 @@ void main() {
         expect(notifier.carAsked, 1, reason: 'asked as it is announced');
       });
 
+      test('asked once a pass, however many folders have new mail, and '
+          'again the next pass', () async {
+        final account = await addAccount();
+        await sync().run();
+        final work = (await engine.loadFolders(account.id))
+            .singleWhere((f) => f.name == 'Work');
+        state.prefs = state.prefs.copyWith(watchedFolderIds: {work.id});
+        await sync().run();
+        deliver(subject: 'In the Inbox');
+        deliver(subject: 'At work', to: 'Work');
+        notifier.car = true;
+
+        final one = sync();
+        await one.run();
+
+        expect(notifier.posted.map((n) => n.car), everyElement(isNotNull));
+        expect(notifier.posted, hasLength(2));
+        expect(notifier.carAsked, 1);
+
+        deliver(subject: 'Later');
+        await one.run();
+        expect(notifier.carAsked, 2);
+      });
+
       test('nothing is asked while there is nothing to announce', () async {
         await addAccount();
         notifier.car = true;

@@ -101,6 +101,8 @@ class BackgroundSync {
   }) async {
     final prefs = await state.readPrefs();
     if (!prefs.syncs) return const BackgroundSyncReport();
+    // A new pass: the car is asked about again. See [_inCar].
+    _carAsked = null;
     // Changes made while a server was out of reach, sent before the sync,
     // so that what it reads is the mail as the person left it. Never
     // throws; see KeepsChangesForLater.
@@ -203,6 +205,10 @@ class BackgroundSync {
     var posted = 0;
     try {
       final rules = prefs ?? await state.readPrefs();
+      // Called by itself, not from [run], this is the pass.
+      if (prefs == null) _carAsked = null;
+      // What is read whole for the car, kept for [_invite].
+      final bodies = <String, MailBody?>{};
       final now = _clock();
       final inMeetingNow = await _meetingOn(rules, now);
       final accounts = {
@@ -239,12 +245,13 @@ class BackgroundSync {
         if (folder == null || said.isEmpty) continue;
         final silently = inMeetingNow && rules.quietInMeetings(account.id);
         final chosen = said.take(maxPerFolder).toList();
-        final car = await _forCar(rules, account, chosen);
+        final car = await _forCar(rules, account, chosen, bodies: bodies);
         final batch = [
           for (final m in chosen)
             MailNotification.forMessage(
               m,
-              invitation: (await _invite(m))?.isRequest ?? false,
+              invitation:
+                  (await _invite(m, bodies: bodies))?.isRequest ?? false,
               silent: silently,
               car: car[m.id],
             ),
@@ -509,16 +516,19 @@ class BackgroundSync {
   /// [messages], about to be announced, as the car is given them, by
   /// message id: for each, who it is from and its own words to read out
   /// (see [CarForm]). Empty unless Settings has the car on and Android
-  /// Auto has the phone on a car's screen now, which is asked only here,
-  /// when there is mail to announce: nowhere else is a message posted in
-  /// the car's form, or read whole to be announced.
+  /// Auto has the phone on a car's screen, which is asked only from here,
+  /// when there is mail to announce, and once a pass ([_inCar]): nowhere
+  /// else is a message posted in the car's form, or read whole to be
+  /// announced.
   ///
   /// In the car each message's body is read, since the few words the list
   /// has are not the message: one request to its server for each, which
   /// also keeps it, so it opens at once later. [carReadWithin] is all the
   /// batch may spend on it. One that could not be read in time, or at
   /// all, is given the list's few words; one in [bodies] is not read
-  /// again, and one kept there as not read is not tried again.
+  /// again, and one kept there as not read is not tried again. Each one
+  /// read here is put in [bodies], so the pass does not ask for it again
+  /// to see whether it is an invitation.
   ///
   /// Never throws: a message that cannot be made ready for the car goes up
   /// as it would anywhere else.
@@ -526,21 +536,10 @@ class BackgroundSync {
     SyncPrefs prefs,
     Account account,
     List<MailMessage> messages, {
-    Map<String, MailBody?> bodies = const {},
+    required Map<String, MailBody?> bodies,
   }) async {
     if (!prefs.car || messages.isEmpty) return const {};
-    try {
-      if (!await notifier.inCar()) {
-        // Said, with nothing of the mail, so a drive where nothing came up
-        // on the car's screen can be told from one with no new mail.
-        debugPrint('[myemail] car: not connected, new mail as on the phone');
-        return const {};
-      }
-    } catch (e) {
-      debugPrint('[myemail] car: could not tell whether connected: '
-          '${e.runtimeType}');
-      return const {};
-    }
+    if (!await _inCar()) return const {};
     final forms = <String, CarForm>{};
     final spent = Stopwatch()..start();
     var whole = 0;
@@ -550,6 +549,7 @@ class BackgroundSync {
       if (body == null && !bodies.containsKey(m.id) && left > Duration.zero) {
         try {
           body = await engine.loadMessageBody(m.id).timeout(left);
+          bodies[m.id] = body;
         } catch (e) {
           // Its kind alone: the error's text may carry the message's.
           debugPrint('[myemail] car: a message not read whole: '
@@ -573,6 +573,31 @@ class BackgroundSync {
         'read out, $whole whole, ${spent.elapsedMilliseconds} ms');
     return forms;
   }
+
+  /// The answer of [_inCar] for the pass under way.
+  Future<bool>? _carAsked;
+
+  /// Whether Android Auto has the phone on a car's screen: asked of the
+  /// notifier the first time a pass has mail to announce, and that answer
+  /// kept for the rest of the pass. A pass with mail in three folders
+  /// asked three times, and each is a question to another app. Never
+  /// throws: where it cannot be told, not in a car.
+  Future<bool> _inCar() => _carAsked ??= () async {
+        try {
+          final car = await notifier.inCar();
+          // Said, with nothing of the mail, so a drive where nothing came
+          // up on the car's screen can be told from one with no new mail.
+          if (!car) {
+            debugPrint(
+                '[myemail] car: not connected, new mail as on the phone');
+          }
+          return car;
+        } catch (e) {
+          debugPrint('[myemail] car: could not tell whether connected: '
+              '${e.runtimeType}');
+          return false;
+        }
+      }();
 
   /// [replyFiling] asked, or off where it is not given or cannot say.
   ReplyFiling _replyFiling() {
@@ -643,6 +668,8 @@ class BackgroundSync {
     try {
       final body =
           await engine.loadMessageBody(message.id).timeout(invitationReadFor);
+      // Kept for the car, which reads the message out: see [_forCar].
+      bodies?[message.id] = body;
       return CalendarInvite.parse(body.calendar ?? '');
     } catch (e) {
       debugPrint('[myemail] could not tell whether an invitation: $e');

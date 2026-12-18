@@ -6,7 +6,9 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:myemail/data/notifications/android_mail_notifier.dart';
 import 'package:myemail/data/notifications/mail_notifier.dart';
+import 'package:myemail/data/notifications/notification_action_isolate.dart';
 import 'package:myemail/data/notifications/notification_actions.dart';
+import 'package:myemail/data/notifications/pending_actions.dart';
 import 'package:myemail/domain/account.dart';
 import 'package:myemail/domain/folder_capabilities.dart';
 import 'package:myemail/domain/folder_role.dart';
@@ -130,9 +132,14 @@ void main() {
       expect(style.person.name, isNotEmpty, reason: 'Android refuses none');
       expect(style.messages!.map((m) => m.text),
           ['Re: Lunch\n\nFirst part.', 'Second part.']);
+      // A millisecond apart, so Android, which sorts them by time, keeps
+      // the parts in order.
+      expect(style.messages!.map((m) => m.timestamp), [
+        message.date,
+        message.date.add(const Duration(milliseconds: 1)),
+      ]);
       for (final m in style.messages!) {
         expect(m.person!.name, 'Dana Levi to Hadco');
-        expect(m.timestamp, message.date);
         expect(m.text.length, lessThanOrEqualTo(carPartLength));
       }
       // One person writing to you: not a group, and so no title, which
@@ -223,6 +230,177 @@ void main() {
       expect(details.groupKey, 'mailtree.account.a');
       expect(details.tag, message.id);
       expect(details.channelId, AndroidMailNotifier.channelId);
+    });
+  });
+
+  group('a phone that will not post the car\'s form', () {
+    test('is given the message again in its own, and the rest of the batch '
+        'goes up', () async {
+      plugin.refusesConversations = true;
+      final second = MailNotification(
+        id: 99,
+        title: 'Avi',
+        body: 'Hello',
+        payload: 'a:INBOX#8',
+        when: message.date,
+      );
+      await notifier.showNewMail(
+        account: account,
+        folder: inbox,
+        notifications: [forCar(), second],
+      );
+
+      final details = plugin.shown[message.id]!;
+      expect(details.styleInformation, isA<BigTextStyleInformation>());
+      expect(details.category, AndroidNotificationCategory.email);
+      expect(details.subText, isNull);
+      expect([for (final a in details.actions!) a.id], [
+        NotificationActions.replyId,
+        NotificationActions.replyAllId,
+        NotificationActions.deleteId,
+      ]);
+      expect(plugin.shown, contains('a:INBOX#8'));
+      expect(plugin.tried.where((t) => t == message.id), hasLength(2),
+          reason: 'the car\'s form first');
+    });
+
+    test('and one that will not post the phone\'s either says so, as it '
+        'always did', () async {
+      plugin.refusesAll = true;
+      await expectLater(
+        notifier.showNewMail(
+          account: account,
+          folder: inbox,
+          notifications: [MailNotification.forMessage(message)],
+        ),
+        throwsStateError,
+      );
+    });
+  });
+
+  group('a reply that did not go', () {
+    const spoken = PendingAction(
+      actionId: NotificationActions.replyId,
+      messageId: 'a:INBOX#7',
+      typed: 'Noon is fine.',
+    );
+
+    Future<AndroidNotificationDetails?> reported(
+      ActionOutcome outcome,
+      PendingAction action, {
+      required bool car,
+    }) async {
+      await reportOutcome(
+        outcome,
+        action,
+        plugin: plugin,
+        inCar: () async => car,
+      );
+      return plugin.shown[null];
+    }
+
+    test('is said in the car as a conversation Android Auto reads out, '
+        'with a mark as read that only takes it down', () async {
+      final details =
+          (await reported(ActionOutcome.notKept, spoken, car: true))!;
+
+      final style = details.styleInformation;
+      expect(style, isA<MessagingStyleInformation>());
+      style as MessagingStyleInformation;
+      expect(style.messages!.single.person!.name, 'MyEmail');
+      expect(style.messages!.single.text,
+          contains(ActionOutcome.notKept.message!));
+      expect(style.messages!.single.text, contains('Noon is fine.'),
+          reason: 'the words are nowhere else');
+      expect(details.category, AndroidNotificationCategory.message);
+      final read = details.actions!.single;
+      expect(read.id, NotificationActions.heardId);
+      expect(read.semanticAction, SemanticAction.markAsRead);
+      expect(read.showsUserInterface, isFalse);
+      expect(read.cancelNotification, isTrue);
+      expect(read.invisible, isTrue);
+      expect(read.inputs, isEmpty);
+      expect(NotificationActions.isKnown(NotificationActions.heardId),
+          isFalse,
+          reason: 'pressed, it is queued as nothing and does nothing');
+    });
+
+    test('is said on the phone as it always was', () async {
+      final details =
+          (await reported(ActionOutcome.notKept, spoken, car: false))!;
+      final style = details.styleInformation;
+      expect(style, isA<BigTextStyleInformation>());
+      expect((style as BigTextStyleInformation).bigText,
+          contains('Noon is fine.'));
+      expect(details.category, AndroidNotificationCategory.email);
+      expect(details.actions, isNull);
+    });
+
+    test('that arrived with no words is said in the car, and only there',
+        () async {
+      const wordless = PendingAction(
+        actionId: NotificationActions.replyId,
+        messageId: 'a:INBOX#7',
+      );
+      expect(
+        await reported(ActionOutcome.nothingTyped, wordless, car: false),
+        isNull,
+      );
+      final details =
+          (await reported(ActionOutcome.nothingTyped, wordless, car: true))!;
+      final style = details.styleInformation as MessagingStyleInformation;
+      expect(style.messages!.single.text, replyWithNoWords);
+    });
+
+    test('a press that went says nothing, in the car or out', () async {
+      for (final car in [true, false]) {
+        expect(await reported(ActionOutcome.sent, spoken, car: car), isNull);
+        expect(
+          await reported(
+            ActionOutcome.markedRead,
+            const PendingAction(
+              actionId: NotificationActions.readId,
+              messageId: 'a:INBOX#7',
+            ),
+            car: car,
+          ),
+          isNull,
+        );
+      }
+    });
+
+    test('long words go in parts Android does not cut', () async {
+      final long = PendingAction(
+        actionId: NotificationActions.replyId,
+        messageId: 'a:INBOX#7',
+        typed: List.filled(400, 'word').join(' '),
+      );
+      final details =
+          (await reported(ActionOutcome.notKept, long, car: true))!;
+      final style = details.styleInformation as MessagingStyleInformation;
+      expect(style.messages!.length, greaterThan(1));
+      for (final m in style.messages!) {
+        expect(m.text.length, lessThanOrEqualTo(carPartLength));
+      }
+    });
+
+    test('is said the old way where the phone will not post the car\'s',
+        () async {
+      plugin.refusesConversations = true;
+      final details =
+          (await reported(ActionOutcome.notKept, spoken, car: true))!;
+      expect(details.styleInformation, isA<BigTextStyleInformation>());
+    });
+
+    test('and where the car cannot be asked about', () async {
+      await reportOutcome(
+        ActionOutcome.notKept,
+        spoken,
+        plugin: plugin,
+        inCar: () async => throw StateError('no'),
+      );
+      expect(plugin.shown[null]!.styleInformation,
+          isA<BigTextStyleInformation>());
     });
   });
 
@@ -317,6 +495,15 @@ class _Plugin implements FlutterLocalNotificationsPlugin {
   /// The details of what was shown, by tag: a message's is its id.
   final Map<String?, AndroidNotificationDetails> shown = {};
 
+  /// The tag of each thing asked to be shown, shown or not.
+  final List<String?> tried = [];
+
+  /// A phone whose Android throws at a conversation.
+  bool refusesConversations = false;
+
+  /// And one that throws at anything.
+  bool refusesAll = false;
+
   @override
   Future<bool?> initialize({
     required InitializationSettings settings,
@@ -343,6 +530,12 @@ class _Plugin implements FlutterLocalNotificationsPlugin {
     String? payload,
   }) async {
     final android = notificationDetails!.android!;
+    tried.add(android.tag);
+    if (refusesAll ||
+        (refusesConversations &&
+            android.styleInformation is MessagingStyleInformation)) {
+      throw StateError('not shown');
+    }
     shown[android.tag] = android;
   }
 

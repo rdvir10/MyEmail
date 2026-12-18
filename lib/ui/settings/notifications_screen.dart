@@ -131,6 +131,24 @@ class NotificationsScreen extends ConsumerWidget {
                 onChanged: (on) =>
                     ref.read(syncSettingsProvider.notifier).setCar(on),
               ),
+              // Android Auto takes notifications only from apps installed
+              // from the Play Store, unless it is told otherwise, and
+              // nothing on the car's screen says why nothing came up.
+              if (prefs.car)
+                Padding(
+                  key: const ValueKey('car-unknown-sources'),
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                  child: Text(
+                    'MyEmail is not from the Play Store, so Android Auto '
+                    'must have "Unknown sources" switched on: in Android '
+                    "Auto's settings tap Version, then \"Version and "
+                    'permission info" ten times, then ⋮, Developer '
+                    'settings.',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ),
               // Android Auto offers one reply, so which one is chosen here;
               // the phone's own notification keeps Reply and Reply all.
               if (prefs.car) ...[

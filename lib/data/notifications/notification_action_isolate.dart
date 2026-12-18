@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../domain/calendar_prefs.dart';
 import '../../domain/meeting_alerts.dart';
+import '../../domain/own_words.dart' show partsForCar;
 import '../../domain/signature.dart';
 import '../account_store.dart';
 import '../cache/mail_database.dart';
@@ -364,44 +365,124 @@ Future<(NotificationActions, Future<void> Function())> _openActions() async {
 /// up with the handler that opens a tapped message. Setting it up again
 /// replaced that handler with none, and until the app was restarted a tap
 /// on new mail brought the app forward without opening the message.
+///
+/// In the car, [inCar], it is said in the form Android Auto shows and
+/// reads out, a conversation, as new mail is there: a reply spoken while
+/// driving that did not go would otherwise fail on a phone nobody is
+/// looking at. And there a reply that arrived with no words is said too.
+/// From the shade that is a press on an empty box, with nothing to say
+/// about it; in the car it is an answer that was spoken and did not
+/// arrive.
+///
+/// [plugin] and [inCar] are a test's own.
 Future<void> reportOutcome(
   ActionOutcome outcome,
   PendingAction action, {
   bool pluginReady = false,
+  FlutterLocalNotificationsPlugin? plugin,
+  Future<bool> Function()? inCar,
 }) async {
   var text = outcome.message;
-  if (text == null) return;
+  final wordless = outcome == ActionOutcome.nothingTyped && _isReply(action);
+  if (text == null && !wordless) return;
   // Not kept anywhere else: shown, so it is not gone for good.
   final typed = action.typed?.trim() ?? '';
-  if (outcome.keepsWords && typed.isNotEmpty) {
+  if (text != null && outcome.keepsWords && typed.isNotEmpty) {
     text = '$text\n\nWhat you wrote:\n$typed';
   }
-  final plugin = FlutterLocalNotificationsPlugin();
+  final shows = plugin ?? FlutterLocalNotificationsPlugin();
+  var car = false;
+  try {
+    car = await (inCar ?? AndroidMailNotifier(plugin: shows).inCar)();
+  } catch (e) {
+    // The notifier's own never throws. Not in a car is the answer that
+    // says it as it always was said.
+    debugPrint('[myemail] car: could not tell for a report: '
+        '${e.runtimeType}');
+  }
+  if (text == null && !car) return;
+  final said = text ?? replyWithNoWords;
   if (!pluginReady) {
-    await plugin.initialize(
+    await shows.initialize(
       settings: const InitializationSettings(
         android: AndroidInitializationSettings('@drawable/ic_stat_mail'),
       ),
     );
   }
-  await plugin.show(
-    // Its own id, derived from the message, so two failures for two messages
-    // do not overwrite one another.
-    id: ('action:${action.messageId}').hashCode & 0x7fffffff,
-    title: 'MyEmail',
-    body: text,
-    notificationDetails: NotificationDetails(
-      android: AndroidNotificationDetails(
-        'mailtree.new-mail',
-        'New mail',
-        importance: Importance.defaultImportance,
-        priority: Priority.defaultPriority,
-        category: AndroidNotificationCategory.email,
+  // Its own id, derived from the message, so two failures for two messages
+  // do not overwrite one another.
+  final id = ('action:${action.messageId}').hashCode & 0x7fffffff;
+  Future<void> show({required bool forCar}) => shows.show(
+        id: id,
+        title: 'MyEmail',
+        body: said,
+        notificationDetails: NotificationDetails(
+          android: outcomeDetails(said, car: forCar),
+        ),
+      );
+  if (!car) return show(forCar: false);
+  try {
+    await show(forCar: true);
+  } catch (e) {
+    // The car's form has not been long on any phone: said the old way
+    // before it is not said at all.
+    debugPrint('[myemail] car: a report not shown in its form: '
+        '${e.runtimeType}');
+    await show(forCar: false);
+  }
+}
+
+/// What is said of a reply spoken in the car that arrived with no words.
+const replyWithNoWords = 'Your reply was not sent: its words did not arrive.';
+
+/// How [reportOutcome] says [text]: as big text, or in the [car] as a
+/// conversation of one message from MyEmail, in parts Android does not
+/// cut, with the mark as read Android Auto asks of every conversation.
+/// That one only takes the report down ([NotificationActions.heardId]).
+@visibleForTesting
+AndroidNotificationDetails outcomeDetails(
+  String text, {
+  required bool car,
+  DateTime? now,
+}) {
+  final at = now ?? DateTime.now();
+  final parts = partsForCar(text);
+  return AndroidNotificationDetails(
+    'mailtree.new-mail',
+    'New mail',
+    importance: Importance.defaultImportance,
+    priority: Priority.defaultPriority,
+    category: car
+        ? AndroidNotificationCategory.message
+        : AndroidNotificationCategory.email,
+    actions: car
+        ? const [
+            AndroidNotificationAction(
+              NotificationActions.heardId,
+              'Mark as read',
+              showsUserInterface: false,
+              cancelNotification: true,
+              semanticAction: SemanticAction.markAsRead,
+              invisible: true,
+            ),
+          ]
+        : null,
+    styleInformation: car
+        ? MessagingStyleInformation(
+            const Person(name: 'You'),
+            groupConversation: false,
+            messages: [
+              for (var i = 0; i < parts.length; i++)
+                Message(
+                  parts[i],
+                  at.add(Duration(milliseconds: i)),
+                  const Person(name: 'MyEmail'),
+                ),
+            ],
+          )
         // Without a style Android shows one line, and a reply typed into
         // the shade was cut off after its first few words.
-        styleInformation: BigTextStyleInformation(text),
-      ),
-    ),
+        : BigTextStyleInformation(text),
   );
 }
 

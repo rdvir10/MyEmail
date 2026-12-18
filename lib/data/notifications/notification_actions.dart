@@ -57,6 +57,13 @@ class NotificationActions {
   /// phone's notification carries it unseen (see `newMailActions`).
   static const readId = 'mailtree.read';
 
+  /// Heard, on a notification that is only something said: in the car a
+  /// failed reply's report carries it as its mark as read, which Android
+  /// Auto presses once it has read the report out. Pressing it takes the
+  /// report down and nothing else, so it is not among the presses the app
+  /// knows ([isKnown]) and is never queued.
+  static const heardId = 'mailtree.heard';
+
   /// An invitation's. Since 3.9.0 they bring the app forward, which opens
   /// the invitation and asks how the answer goes, as its card's own
   /// buttons do (see [answering]). One on a notification posted before
