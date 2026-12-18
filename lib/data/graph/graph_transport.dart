@@ -116,8 +116,99 @@ class GraphTransport implements ImapTransport, LooksOnce {
 
   // --- folders ---------------------------------------------------------------
 
+  /// The folder listing under way, and the [GraphMailApi.changeMark] it
+  /// began at; see [listFolders].
+  ({Future<List<RemoteFolder>> done, int from})? _walk;
+
+  /// The listing to follow it, for asks it could not answer.
+  Future<List<RemoteFolder>>? _nextWalk;
+
+  /// When the last listing ended, and the change mark it began at; see
+  /// [_folderId].
+  ({DateTime at, int from})? _listed;
+
+  /// How long a listing's word that a folder is not there is taken, with
+  /// nothing changed since; see [_folderId].
+  static const notThereFor = Duration(seconds: 30);
+
+  /// Every folder, with its counts and role.
+  ///
+  /// One listing at a time. An ask while one is under way is given that
+  /// one's answer, rather than a walk of its own beside it: Microsoft
+  /// allows an app four requests at once on a mailbox, and on the day after
+  /// 3.26.4 every request it turned away in an hour was this walk. As the
+  /// app opened, the tree, the list on screen and the Inbox each walked the
+  /// work mailbox at once, from a connection that did not yet know where
+  /// any folder was; later, a refresh after a mark walked beside the
+  /// minute's own.
+  ///
+  /// Not a listing begun before a change was sent ([GraphMailApi
+  /// .changeMark]): its counts and folders may be from before the change,
+  /// and the ask after a mark, a new folder or a rename is there to see it.
+  /// That ask waits for the walk under way to end and then walks again,
+  /// still one at a time, and any ask meanwhile shares the new walk. A walk
+  /// that fails fails every ask that shared it, and the next ask walks
+  /// afresh.
   @override
-  Future<List<RemoteFolder>> listFolders() async {
+  Future<List<RemoteFolder>> listFolders() => _listing('asked');
+
+  /// [listFolders], said in the log as for [why].
+  Future<List<RemoteFolder>> _listing(String why) {
+    final next = _nextWalk;
+    if (next != null) return _shared(next, why);
+    final running = _walk;
+    if (running == null) return _walkFor(why);
+    if (running.from == api.changeMark) return _shared(running.done, why);
+    late final Future<List<RemoteFolder>> after;
+    after = running.done
+        // Its failure is told to whoever asked for it.
+        .then((_) {}, onError: (Object _) {})
+        .then((_) {
+      if (identical(_nextWalk, after)) _nextWalk = null;
+      return _walkFor('$why, after a change');
+    });
+    _nextWalk = after;
+    return after;
+  }
+
+  /// A listing under way, for one more ask. Each gets a list of its own.
+  Future<List<RemoteFolder>> _shared(
+    Future<List<RemoteFolder>> walk,
+    String why,
+  ) {
+    debugPrint('[myemail] folders listing shared ($why): one under way');
+    return walk.then(List.of);
+  }
+
+  /// One walk of the folders, said in the log as for [why]: how many
+  /// requests it took, and how long.
+  Future<List<RemoteFolder>> _walkFor(String why) {
+    final from = api.changeMark;
+    final took = Stopwatch()..start();
+    var requests = 0;
+    late final Future<List<RemoteFolder>> done;
+    done = _walkFolders(onRequest: () => requests++).then(
+      (folders) {
+        debugPrint('[myemail] folders listed ($why): $requests requests, '
+            '${took.elapsedMilliseconds} ms');
+        _listed = (at: _clock(), from: from);
+        return folders;
+      },
+      onError: (Object e, StackTrace s) {
+        debugPrint('[myemail] folders not listed ($why): ${e.runtimeType} '
+            'after $requests requests, ${took.elapsedMilliseconds} ms');
+        Error.throwWithStackTrace(e, s);
+      },
+    ).whenComplete(() {
+      if (identical(_walk?.done, done)) _walk = null;
+    });
+    _walk = (done: done, from: from);
+    return done;
+  }
+
+  Future<List<RemoteFolder>> _walkFolders({
+    void Function()? onRequest,
+  }) async {
     // The folders are walked every time: that gives the counts, and folders
     // made, renamed or moved. Which of them is the Inbox and the rest is
     // kept from the last time Microsoft was asked, and asked again only
@@ -155,7 +246,7 @@ class GraphTransport implements ImapTransport, LooksOnce {
     // form of wait. That wraps any failure in a ParallelWaitError, which would
     // replace the message this app wrote for the person — "sign in again", or
     // whatever Graph actually said — with wrapper text naming neither.
-    final foldersRequest = api.listFolders();
+    final foldersRequest = api.listFolders(onRequest: onRequest);
     var wellKnownRequest =
         why == null ? null : api.wellKnownFolderIds(waitIfBusy: patient);
     // Registers a handler, so if the listing throws first and this one is
@@ -963,7 +1054,7 @@ class GraphTransport implements ImapTransport, LooksOnce {
     int limit = 100,
     SearchField field = SearchField.all,
   }) async {
-    if (_folderIds.isEmpty) await listFolders();
+    if (_folderIds.isEmpty) await _listing('folder ids');
     final pathOf = {
       for (final MapEntry(:key, :value) in _folderIds.entries) value: key,
     };
@@ -1030,7 +1121,7 @@ class GraphTransport implements ImapTransport, LooksOnce {
   ) async {
     final found = await api.withMessageIdEverywhere(_bracketed(messageId));
     if (found.isEmpty) return const [];
-    if (_folderIds.isEmpty) await listFolders();
+    if (_folderIds.isEmpty) await _listing('folder ids');
     final paths = {
       for (final MapEntry(:key, :value) in _folderIds.entries) value: key,
     };
@@ -1054,7 +1145,7 @@ class GraphTransport implements ImapTransport, LooksOnce {
   }) async {
     final found = await api.flaggedEverywhere(top: limit);
     if (found.isEmpty) return const [];
-    if (_folderIds.isEmpty) await listFolders();
+    if (_folderIds.isEmpty) await _listing('folder ids');
     final paths = {
       for (final MapEntry(:key, :value) in _folderIds.entries) value: key,
     };
@@ -1608,7 +1699,7 @@ class GraphTransport implements ImapTransport, LooksOnce {
 
   /// Every folder's path by its Graph id, for reading a rule's folder.
   Future<Map<String, String>> folderPathsById() async {
-    if (_folderIds.isEmpty) await listFolders();
+    if (_folderIds.isEmpty) await _listing('folder ids');
     return {
       for (final MapEntry(:key, :value) in _folderIds.entries) value: key,
     };
@@ -1619,8 +1710,22 @@ class GraphTransport implements ImapTransport, LooksOnce {
   Future<String> _folderId(String path) async {
     final known = _folderIds[path];
     if (known != null) return known;
-    // First call of a session, or a folder made on another device.
-    await listFolders();
+    // First call of a session, or a folder made on another device. Not
+    // where a listing ended moments ago with nothing changed here since it
+    // began: it said the folder is not there. A folder gone from the server
+    // and still asked for, by a list on screen or a widget, otherwise cost
+    // a walk of the whole mailbox at every ask, beside the tree's own.
+    final listed = _listed;
+    final age = listed == null ? null : _clock().difference(listed.at);
+    if (listed != null &&
+        listed.from == api.changeMark &&
+        !age!.isNegative &&
+        age < notThereFor) {
+      debugPrint('[myemail] folder not in the listing of '
+          '${age.inSeconds}s ago; not listed again');
+    } else {
+      await _listing('a folder not known');
+    }
     final found = _folderIds[path];
     if (found == null) {
       throw StateError('No such folder on the server: $path');

@@ -39,12 +39,30 @@ class BackgroundSync {
     this.replyFiling,
     this.filingWithin = const Duration(seconds: 20),
     this.carReadWithin = const Duration(seconds: 8),
+    this.listedAt,
     DateTime Function()? clock,
   }) : _clock = clock ?? DateTime.now;
 
   final MailEngine engine;
   final MailNotifier notifier;
   final SyncStateStore state;
+
+  /// When each account's folder list was last written, by the app or a
+  /// pass (FolderListStore.writtenAt); see [listedLately]. Null: never
+  /// known, and every pass that lists folders asks the server.
+  final DateTime? Function(String accountId)? listedAt;
+
+  /// How recent a Microsoft account's folder list has to be for a pass
+  /// to take it rather than walk the mailbox again.
+  ///
+  /// The app, while in front, lists every account each minute and after
+  /// each pass; the push worker, running beside it for hours, walked each
+  /// Microsoft mailbox again every five minutes, and Microsoft allows an
+  /// app only four requests at once on a mailbox, the app's and the
+  /// worker's together. A pass's own lists are five minutes apart, so
+  /// only the app's are this recent. The folders' mail is still synced
+  /// from the server; only the walk is spared.
+  static const listedLately = Duration(minutes: 2);
 
   /// Whether you are in a meeting at a time, from what the device kept of
   /// the calendars (`inMeetingFromKept`): new mail to an account quiet in
@@ -280,8 +298,14 @@ class BackgroundSync {
     SyncPrefs prefs = const SyncPrefs(),
     ReplyFiling filing = ReplyFiling.off,
   }) async {
-    final saved =
-        listFolders ? const <MailFolder>[] : await engine.cachedFolders(account.id);
+    final listedAgo = listFolders ? _listedLately(account) : null;
+    final saved = listFolders && listedAgo == null
+        ? const <MailFolder>[]
+        : await engine.cachedFolders(account.id);
+    if (listedAgo != null && saved.isNotEmpty) {
+      debugPrint('[myemail] background: folders as listed '
+          '${listedAgo.inSeconds}s ago, not walked again');
+    }
     final folders =
         saved.isNotEmpty ? saved : await engine.loadFolders(account.id);
     // The Inboxes, and any folder chosen to be announced as well.
@@ -314,6 +338,18 @@ class BackgroundSync {
       synced.add(folder.id);
     }
     return (posted: posted, scanned: watched.length);
+  }
+
+  /// How long ago [account]'s folders were listed, where it is a Microsoft
+  /// one listed within [listedLately]; null otherwise. Not Gmail's, whose
+  /// listing is one cheap command.
+  Duration? _listedLately(Account account) {
+    if (account.provider != MailProvider.outlook) return null;
+    final at = listedAt?.call(account.id);
+    if (at == null) return null;
+    final age = _clock().difference(at);
+    // A time ahead of now says nothing about how old the list is.
+    return age.isNegative || age >= listedLately ? null : age;
   }
 
   /// [meetingMail] has [account] added where the folder has new meeting

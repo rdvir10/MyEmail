@@ -123,6 +123,23 @@ class GraphMailApi {
     }
   }
 
+  /// Moved on as each change to the mailbox is sent through this object,
+  /// and again as it is answered: a move, a mark, a delete, a folder made
+  /// or renamed, a draft saved. Also by [changedElsewhere].
+  ///
+  /// For GraphTransport, which shares a folder listing under way with a
+  /// second ask only where this has not moved since the listing began: one
+  /// begun before a message was marked read has the unread count from
+  /// before, and handed to the refresh that followed the mark, it put the
+  /// old count back in the tree.
+  int get changeMark => _changeMark;
+  int _changeMark = 0;
+
+  /// A change to the mailbox made other than through this object: a
+  /// message sent, which goes by GraphSender. Said as it starts and as it
+  /// ends; see [changeMark].
+  void changedElsewhere() => _changeMark++;
+
   /// Said in the log, with [what] was asked: waited out in silence, a
   /// throttle looked like nothing but a slow app.
   Future<void> _waitOut(Duration wait, String what) {
@@ -237,8 +254,12 @@ class GraphMailApi {
   ///
   /// Graph returns only the top level from /me/mailFolders, so this walks
   /// down. [maxDepth] stops a malformed parent chain from recursing forever;
-  /// real mailboxes are nowhere near it.
-  Future<List<GraphFolder>> listFolders({int maxDepth = 8}) async {
+  /// real mailboxes are nowhere near it. [onRequest] is told of each
+  /// request the walk makes, for the log.
+  Future<List<GraphFolder>> listFolders({
+    int maxDepth = 8,
+    void Function()? onRequest,
+  }) async {
     final folders = <GraphFolder>[];
 
     Future<void> walk(String? parentId, int depth) async {
@@ -252,6 +273,7 @@ class GraphMailApi {
       });
 
       while (true) {
+        onRequest?.call();
         final json = await _get(next);
         final values = json['value'];
         if (values is! List) break;
@@ -348,6 +370,8 @@ class GraphMailApi {
           ],
         },
         waitIfBusy: waitIfBusy,
+        // Only GETs inside: it changes nothing.
+        reads: true,
       );
 
       // A batch answers 200 even when the requests inside it did not, so
@@ -961,7 +985,7 @@ class GraphMailApi {
       'MailTipsOptions': 'automaticReplies, mailboxFullStatus, '
           'externalMemberCount, totalMemberCount, deliveryRestriction, '
           'recipientScope',
-    });
+    }, reads: true);
     final value = json['value'];
     if (value is! List) return const [];
     return [
@@ -1568,16 +1592,20 @@ class GraphMailApi {
     _own = null;
   }
 
+  /// [reads] for a POST that only asks, which is not a change; see
+  /// [changeMark].
   Future<Map<String, Object?>> _post(
     Uri uri,
     Map<String, Object?> body, {
     bool waitIfBusy = true,
+    bool reads = false,
   }) =>
       _send(
         http.Request('POST', uri)
           ..headers['Content-Type'] = 'application/json'
           ..body = jsonEncode(body),
         waitIfBusy: waitIfBusy,
+        reads: reads,
       );
 
   Future<Map<String, Object?>> _patch(Uri uri, Map<String, Object?> body) =>
@@ -1635,27 +1663,37 @@ class GraphMailApi {
   Future<http.Response> _exchange(
     http.Request request, {
     bool waitIfBusy = true,
+    bool reads = false,
   }) async {
-    for (var attempt = 0;; attempt++) {
-      // Copies, so the one given is never sent and can be copied again.
-      final response = await _authorised(() => _copyOf(request));
+    // Anything but a GET may change the mailbox, and is counted as it goes
+    // and as it ends, answered or not; see [changeMark].
+    final changes = !reads && request.method != 'GET';
+    if (changes) _changeMark++;
+    try {
+      for (var attempt = 0;; attempt++) {
+        // Copies, so the one given is never sent and can be copied again.
+        final response = await _authorised(() => _copyOf(request));
 
-      // Throttled, and Graph has said how long to wait. Waiting it out is the
-      // whole remedy, and doing it here means nothing above this ever has to
-      // know it happened.
-      final wait = _retryAfter(response);
-      if (wait == null || !waitIfBusy || attempt >= maxThrottleRetries) {
-        return response;
+        // Throttled, and Graph has said how long to wait. Waiting it out is
+        // the whole remedy, and doing it here means nothing above this ever
+        // has to know it happened.
+        final wait = _retryAfter(response);
+        if (wait == null || !waitIfBusy || attempt >= maxThrottleRetries) {
+          return response;
+        }
+        await _waitOut(wait, '${request.method} ${request.url.path}');
       }
-      await _waitOut(wait, '${request.method} ${request.url.path}');
+    } finally {
+      if (changes) _changeMark++;
     }
   }
 
   Future<Map<String, Object?>> _send(
     http.Request request, {
     bool waitIfBusy = true,
+    bool reads = false,
   }) async =>
-      _json(await _exchange(request, waitIfBusy: waitIfBusy));
+      _json(await _exchange(request, waitIfBusy: waitIfBusy, reads: reads));
 
   /// What Graph answered, as JSON, or the failure it amounts to.
   ///

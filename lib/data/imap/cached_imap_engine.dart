@@ -3649,8 +3649,18 @@ class CachedImapEngine
     Draft? draft,
     SendTiming? timing,
   }) async {
-    Future<void> server(Future<void> Function() send) =>
-        timing == null ? send() : timing.time('server', send);
+    Future<void> server(Future<void> Function() send) async {
+      // A send puts a copy in Sent Items and may take the draft out of
+      // Drafts, by a route of its own: the listing that follows it must
+      // not be one begun before (see GraphTransport.listFolders).
+      final graph = _transports[account.id];
+      if (graph is GraphTransport) graph.api.changedElsewhere();
+      try {
+        return await (timing == null ? send() : timing.time('server', send));
+      } finally {
+        if (graph is GraphTransport) graph.api.changedElsewhere();
+      }
+    }
 
     final injected = senderFactory?.call(account, credentials);
     if (injected != null) return server(() => injected.send(message));

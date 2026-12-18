@@ -765,6 +765,11 @@ Future<bool> _runLive(Map<String, dynamic>? inputData) async {
       engine: liveEngine,
       notifier: notifier,
       state: state,
+      // As written by the app too, read again each pass: see
+      // BackgroundSync.listedLately. Here and not in a one-off pass: this
+      // engine's connections know where each folder is from the passes
+      // before, and one built for a single pass would walk to find out.
+      listedAt: liveEngine.folderLists.writtenAt,
       // From the settings as reloaded each pass: see prefs.reloadCache.
       inMeeting: (now) =>
           inMeetingFromKept(liveEngine, PrefsUiStateStore(prefs), now),
