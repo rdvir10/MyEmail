@@ -5,7 +5,13 @@ import 'package:html/parser.dart' as html_parser;
 /// What a message says itself, without the earlier mail quoted under it.
 @immutable
 class OwnWords {
-  const OwnWords(this.text, {this.history = false, this.forwarded = false});
+  const OwnWords(
+    this.text, {
+    this.history = false,
+    this.forwarded = false,
+    this.earlier = '',
+    this.whole = '',
+  });
 
   /// The message's own words. Empty where it has none: a message passed on
   /// with nothing written above it, or one that is only a picture.
@@ -18,6 +24,19 @@ class OwnWords {
   /// answered. Outlook marks the two alike, so false does not mean it was
   /// not: the subject says so there (see [isForwardSubject]).
   final bool forwarded;
+
+  /// The earlier mail itself, from where everything under it was left out:
+  /// the message passed on or answered, as text, its header lines first.
+  /// Empty where there was no such place, only quoted lines here and there.
+  /// For reading out a message passed on with little written above it, by
+  /// [wordsForCar] alone: it is as [ownWords] reads it, with the marks it
+  /// reads by still in.
+  final String earlier;
+
+  /// Everything the message has, the history too, as text. For a message
+  /// that turned out to have no words of its own where none were expected
+  /// to be missing: a memo that begins as a reply's history does.
+  final String whole;
 }
 
 /// The words of a message that are its own: [html] read where there is
@@ -27,27 +46,41 @@ class OwnWords {
 ///
 /// What counts as history:
 ///
-///  * quoted lines, a `>` before each, and a `<blockquote>` in HTML. The
-///    line that introduces them goes too ("On … wrote:", and what Gmail,
-///    Apple Mail and Outlook write in Hebrew, German, French, Spanish,
-///    Italian and Dutch). Words written between two quotes stay: an answer
-///    given point by point is the message.
-///  * everything from Outlook's header block down ("From:", then "Sent:",
-///    "To:" or "Subject:" within a few lines; in Hebrew and four other
-///    languages too), and in HTML from where Outlook starts the earlier
-///    mail, whatever language its headers are in.
+///  * quoted lines, a `>` before each, and in HTML a `<blockquote>` that
+///    is a quote and not an indent (see [_isQuote]). The line that
+///    introduces them goes too ("On … wrote:", and what Gmail, Apple Mail
+///    and Outlook write in Hebrew, German, French, Spanish, Italian and
+///    Dutch). Words written between two quotes stay: an answer given point
+///    by point is the message.
+///  * everything under such a line with no quote after it, where the line
+///    is a mail program's, with an address or the time of day in it: the
+///    earlier mail unmarked, as HTML read as text leaves it.
+///  * everything from Outlook's header block down ("From:" with both a
+///    "Sent:" or "Date:" and a "Subject:" in the lines after it; in Hebrew
+///    and five other languages too), and in HTML from where Outlook starts
+///    the earlier mail, whatever language its headers are in.
 ///  * everything from "-----Original Message-----" or "---------- Forwarded
 ///    message ---------" down.
 ///
+/// Losing what the sender wrote is worse than reading some history, so
+/// whatever is in doubt is kept: "From:" and "To:" lines with no subject
+/// under them are a shipment's or a meeting's, and "On 3 March the customer
+/// wrote:" with words under it is the sender's own sentence.
+///
 /// Known to miss: a reply written in colour between the lines of an
 /// Outlook original, which has nothing to tell the two apart; a header
-/// block in a language not listed, in a message with no HTML; and a
-/// signature or a legal notice, which are the sender's own words and are
-/// kept.
+/// block in a language not listed, in a message with no HTML; history
+/// under a line that names nobody's address and no time; and a signature
+/// or a legal notice, which are the sender's own words and are kept.
 OwnWords ownWords({required String text, String? html}) {
-  final read = html == null || html.trim().isEmpty || html.length > _mostHtml
+  var read = html == null || html.trim().isEmpty || html.length > _mostHtml
       ? null
       : _readHtml(html);
+  // HTML with no words in it, a picture or a frame, beside a text part
+  // that has them.
+  if (read != null && read.replaceAll(_cutMark, '').trim().isEmpty) {
+    read = null;
+  }
   final lines = (read ?? text)
       .replaceAll('\r\n', '\n')
       .replaceAll('\r', '\n')
@@ -57,37 +90,57 @@ OwnWords ownWords({required String text, String? html}) {
   final kept = <String>[];
   var history = false;
   var forwarded = false;
+  // Where the earlier mail starts, once everything under is left out.
+  var earlierFrom = -1;
   for (var i = 0; i < lines.length; i++) {
     final line = lines[i].trimRight();
     final bare = _bare(line);
     if (bare == _cutMark) {
       history = true;
+      earlierFrom = i + 1;
       break;
     }
     if (_forwardMark.hasMatch(bare)) {
       history = true;
       forwarded = true;
+      earlierFrom = i + 1;
       break;
     }
-    if (_originalMark.hasMatch(bare) || _headerBlockAt(lines, i)) {
+    if (_originalMark.hasMatch(bare)) {
       history = true;
+      earlierFrom = i + 1;
+      break;
+    }
+    if (_headerBlockAt(lines, i)) {
+      history = true;
+      earlierFrom = i;
       break;
     }
     final last = _attributionAt(lines, i);
     if (last >= 0) {
-      history = true;
       var next = last + 1;
       while (next < lines.length && _bare(lines[next]).isEmpty) {
         next++;
       }
       // Quoted lines follow: they go one by one below, and words written
-      // between them stay. Anything else under such a line is the earlier
-      // mail unmarked, as HTML read as text leaves it.
+      // between them stay.
       if (next < lines.length && _isQuoted(lines[next])) {
+        history = true;
         i = last;
         continue;
       }
-      break;
+      // Anything else under such a line is the earlier mail unmarked, as
+      // HTML read as text leaves it, but only under a line a mail program
+      // wrote. "On 3 March the customer wrote:" is the sender's, and so is
+      // what follows it.
+      final whole = [
+        for (var j = i; j <= last; j++) _bare(lines[j]),
+      ].join(' ');
+      if (_byAMailProgram.hasMatch(whole)) {
+        history = true;
+        earlierFrom = last + 1;
+        break;
+      }
     }
     if (_isQuoted(line)) {
       history = true;
@@ -106,13 +159,31 @@ OwnWords ownWords({required String text, String? html}) {
       break;
     }
   }
-  final own = kept
-      .join('\n')
-      .replaceAll(RegExp(r'[ \t]+\n'), '\n')
-      .replaceAll(RegExp(r'\n{3,}'), '\n\n')
-      .trim();
-  return OwnWords(own, history: history, forwarded: forwarded);
+  return OwnWords(
+    _tidy(kept),
+    history: history,
+    forwarded: forwarded,
+    earlier: earlierFrom < 0
+        ? ''
+        : _tidy([for (final l in lines.skip(earlierFrom)) l.trimRight()]),
+    whole: !history
+        ? ''
+        : _tidy([
+            for (final l in lines)
+              if (_bare(l) != _cutMark) _unquoted(l.trimRight()),
+          ]),
+  );
 }
+
+String _tidy(List<String> lines) => lines
+    .join('\n')
+    .replaceAll(RegExp(r'[ \t]+\n'), '\n')
+    .replaceAll(RegExp(r'\n{3,}'), '\n\n')
+    .trim();
+
+/// [line] without the `>` marks of a quote before it.
+String _unquoted(String line) =>
+    line.replaceFirst(RegExp(r'^\s*(?:>\s?)+'), '');
 
 /// Whether [subject] says its message was passed on: "Fw:", "Fwd:", and
 /// what Outlook and Gmail write in Hebrew, German and French.
@@ -120,6 +191,15 @@ bool isForwardSubject(String subject) => _forwardSubject.hasMatch(subject);
 
 final _forwardSubject = RegExp(
   r'^\s*(fw|fwd|wg|tr|הועבר|העברה)\s*:',
+  caseSensitive: false,
+);
+
+/// Whether [subject] says its message is an answer: "Re:", and what
+/// Outlook writes in Hebrew, German and Swedish.
+bool isReplySubject(String subject) => _replySubject.hasMatch(subject);
+
+final _replySubject = RegExp(
+  r'^\s*(re|aw|sv|תגובה|השב)\s*:',
   caseSensitive: false,
 );
 
@@ -158,24 +238,33 @@ final _originalMark = RegExp(
 );
 
 final _headerFrom = RegExp(r'^(?:From|מאת|Von|De|Da|Van)\s*:\s*\S');
-final _headerNext = RegExp(
-  r'^(?:Sent|Date|To|Subject|נשלח|תאריך|אל|נושא|Gesendet|Datum|An|Betreff|'
-  r'Envoyé|À|Objet|Enviado|Fecha|Para|Asunto|Inviato|Oggetto|Verzonden|'
-  r'Aan|Onderwerp)\s*:',
+final _headerDate = RegExp(
+  r'^(?:Sent|Date|נשלח|תאריך|Gesendet|Datum|Envoyé|Enviado(?: el)?|'
+  r'Enviada em|Fecha|Data|Inviato|Verzonden)\s*:',
+);
+final _headerSubject = RegExp(
+  r'^(?:Subject|נושא|Betreff|Objet|Asunto|Assunto|Oggetto|Onderwerp)\s*:',
 );
 
-/// Whether Outlook's header block starts at [i]: a "From:" line with
-/// "Sent:", "Date:", "To:" or "Subject:" within the four lines that have
-/// anything on them after it. The second line is asked for so that a
-/// message which itself says "From: the desk of …" is not cut there.
+/// Whether a mail program's header block starts at [i]: a "From:" line
+/// with both a "Sent:" or "Date:" line and a "Subject:" line among the
+/// eight lines that have anything on them after it. Outlook's, Gmail's and
+/// Apple Mail's blocks have both. A shipment's "From: Shanghai", "To:
+/// Haifa", "Date: 12 January", a meeting moved "From: 10:00", "To: 11:00"
+/// and a web form's "From:" and "Subject:" have one or neither, and are
+/// what the message says.
 bool _headerBlockAt(List<String> lines, int i) {
   if (!_headerFrom.hasMatch(_bare(lines[i]))) return false;
   var seen = 0;
-  for (var j = i + 1; j < lines.length && seen < 4; j++) {
+  var date = false;
+  var subject = false;
+  for (var j = i + 1; j < lines.length && seen < 8; j++) {
     final bare = _bare(lines[j]);
     if (bare.isEmpty) continue;
-    if (_headerNext.hasMatch(bare)) return true;
     seen++;
+    if (_headerDate.hasMatch(bare)) date = true;
+    if (_headerSubject.hasMatch(bare)) subject = true;
+    if (date && subject) return true;
   }
   return false;
 }
@@ -198,12 +287,30 @@ final _attribution = [
   RegExp(r'^Op\s(?=.*\d).{6,}\sschreef\s.{1,200}:$'),
 ];
 
+/// What only a mail program puts in the line over the earlier mail: the
+/// sender's address, or the time of day it was sent.
+final _byAMailProgram = RegExp(
+  r'[^\s<>@]@[^\s<>@]+\.[^\s<>@]|\b\d{1,2}:\d{2}\b',
+);
+
+/// A first line that is the start of such a line folded, and not a
+/// sentence of the sender's: it begins as they do, has a number in it and
+/// ends in the middle of things.
+final _startsFolded = RegExp(
+  r'^(?:On|בתאריך|Am|Le|El|Il|Op)\s(?=.*\d).*[^.!?,;:]$',
+);
+
 /// Where the line that introduces a quote ends, if one starts at [i]: [i]
 /// itself, or a line or two on where a long one was folded, as Gmail folds
 /// `On …, Dana Levi <dana@example.com>` and `wrote:` at 78 characters.
 /// The folded-off end is a few words at most. -1 where none starts there.
+///
+/// Not from [i] where the line after it is such a line by itself: then
+/// [i] is the sender's last line, "Yes, 5 works.", straight over
+/// `Dana Levi <dana@example.com> wrote:`, and it stays.
 int _attributionAt(List<String> lines, int i) {
-  var joined = _bare(lines[i]);
+  final first = _bare(lines[i]);
+  var joined = first;
   if (joined.isEmpty || joined.startsWith('>')) return -1;
   for (var last = i; last < lines.length && last <= i + 2; last++) {
     if (last > i) {
@@ -214,6 +321,14 @@ int _attributionAt(List<String> lines, int i) {
     }
     if (joined.length > 400) return -1;
     if (joined.endsWith(':') && _attribution.any((a) => a.hasMatch(joined))) {
+      if (last > i && !_startsFolded.hasMatch(first)) {
+        for (var from = i + 1; from <= last; from++) {
+          final rest = [
+            for (var j = from; j <= last; j++) _bare(lines[j]),
+          ].join(' ');
+          if (_attribution.any((a) => a.hasMatch(rest))) return -1;
+        }
+      }
       return last;
     }
   }
@@ -224,10 +339,16 @@ int _attributionAt(List<String> lines, int i) {
 /// earlier mail, or dashes.
 final _rule = RegExp(r'^[-_=\s]{3,}$');
 
+/// The line a phone signs with. Its wording names the device or the mail
+/// program: "Sent from my office this morning" and "נשלח מהמחסן הבוקר."
+/// are messages, a whole one sometimes.
 final _phoneSignature = RegExp(
-  r'^(?:sent from (?:my \w[\w ]{0,30}|outlook.{0,30}|yahoo mail.{0,30}|'
+  r'^(?:sent from (?:my (?:[\w,.-]+ ){0,4}?(?:iphone|ipad|galaxy|samsung|'
+  r'android|pixel|phone|smartphone|mobile|device|tablet|blackberry|huawei|'
+  r'xiaomi|oneplus)\b.{0,12}|outlook.{0,30}|yahoo mail.{0,30}|'
   r'mail for windows.{0,10}|proton ?mail.{0,20})|get outlook for \w+.*|'
-  r'נשלח מה.{1,30})$',
+  r'נשלח מ(?:\S+\s){0,3}?\S*(?:שלי|iphone|ipad|galaxy|android|outlook|'
+  r'אייפון|אייפד|גלקסי|אנדרואיד|סמסונג)\S{0,3}(?: עבור \S+)?)$',
   caseSensitive: false,
 );
 
@@ -244,6 +365,34 @@ const _earlierMailIds = {
 /// And by its class: Yahoo's and Proton's.
 const _earlierMailClasses = {'yahoo_quoted', 'protonmail_quote'};
 
+/// The classes mail programs give the `<blockquote>` of a quote.
+const _quoteClasses = {
+  'gmail_quote',
+  'protonmail_quote',
+  'yahoo_quoted',
+  'tutanota_quote',
+};
+
+/// The line down the side of a quote, on whichever side the language
+/// puts it.
+final _sideBorder = RegExp(
+  r'border-(?:left|right|inline-start)(?:-style)?\s*:[^;]*'
+  r'\b(?:solid|dashed|dotted|double)',
+  caseSensitive: false,
+);
+
+/// Whether [blockquote] quotes earlier mail: said to be one (`type="cite"`,
+/// as Apple Mail and Thunderbird say it), of a class that is, with a line
+/// down its side as Gmail and MyEmail draw one, or straight under a line
+/// that introduces one ([under]). Any other is the sender's own, moved in
+/// from the margin: Gmail's indent button writes a `<blockquote>` with no
+/// border, and the terms someone set out that way are the message.
+bool _isQuote(dom.Element blockquote, String under) =>
+    blockquote.attributes['type']?.toLowerCase() == 'cite' ||
+    blockquote.classes.any(_quoteClasses.contains) ||
+    _sideBorder.hasMatch(blockquote.attributes['style'] ?? '') ||
+    _attribution.any((a) => a.hasMatch(_bare(under)));
+
 /// Outlook for Windows starts the earlier mail with a rule drawn as a
 /// border, in one of two blues, over the headers, in whatever language
 /// they are.
@@ -254,13 +403,10 @@ final _outlookRule = RegExp(
 
 final _hidden = RegExp(r'display\s*:\s*none', caseSensitive: false);
 
-class _EarlierMail implements Exception {
-  const _EarlierMail();
-}
-
 /// [html] as text, a line where the markup breaks one, with a `>` before
-/// each line of a `<blockquote>` and [_cutMark] where Outlook starts the
-/// earlier mail, so [ownWords] reads it as it reads a plain message.
+/// each line of a quote and [_cutMark] where Outlook starts the earlier
+/// mail, so [ownWords] reads it as it reads a plain message. All of it,
+/// the earlier mail too: a message passed on is read out from there.
 String _readHtml(String html) {
   const blocks = {
     'p', 'div', 'li', 'tr', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'pre',
@@ -291,30 +437,26 @@ String _readHtml(String html) {
             RegExp(r'^\s*\S{1,14}\s*:').hasMatch(node.text))) {
       out.endLine();
       out.write('$_cutMark\n');
-      throw const _EarlierMail();
     }
     if (tag == 'br') {
       out.write('\n');
       return;
     }
-    if (tag == 'blockquote') {
+    if (tag == 'blockquote' && _isQuote(node, out.lastLine)) {
       final quoted = _Lines();
-      var ended = false;
-      try {
-        for (final child in node.nodes) {
-          walk(child, quoted);
-        }
-      } on _EarlierMail {
-        ended = true;
+      for (final child in node.nodes) {
+        walk(child, quoted);
       }
       out.endLine();
-      for (final l in quoted.toString().split('\n')) {
-        if (l.trim().isNotEmpty) out.write('> ${l.trim()}\n');
+      // Its empty lines too: where it is a message passed on, one ends
+      // the headers over it.
+      for (final l in quoted.toString().trim().split('\n')) {
+        final words = l.trim();
+        if (words != _cutMark) out.write(words.isEmpty ? '>\n' : '> $words\n');
       }
-      if (ended) throw const _EarlierMail();
       return;
     }
-    final isBlock = blocks.contains(tag);
+    final isBlock = blocks.contains(tag) || tag == 'blockquote';
     if (isBlock) out.endLine();
     for (final child in node.nodes) {
       walk(child, out, pre: pre || tag == 'pre');
@@ -325,11 +467,7 @@ String _readHtml(String html) {
   }
 
   final out = _Lines();
-  try {
-    walk(html_parser.parse(html), out);
-  } on _EarlierMail {
-    // Nothing under it is read.
-  }
+  walk(html_parser.parse(html), out);
   return out
       .toString()
       .replaceAll('\u00A0', ' ')
@@ -343,11 +481,28 @@ String _readHtml(String html) {
 class _Lines {
   final _text = StringBuffer();
   bool _atStart = true;
+  String _line = '';
+  String _last = '';
+
+  /// The last line written that has anything on it, the one being written
+  /// if it has.
+  String get lastLine => _line.trim().isEmpty ? _last : _line;
 
   void write(String more) {
     if (more.isEmpty) return;
     _text.write(more);
     _atStart = more.endsWith('\n');
+    final lines = more.split('\n');
+    for (var i = 0; i < lines.length; i++) {
+      if (i > 0) {
+        if (_line.trim().isNotEmpty) _last = _line;
+        _line = '';
+      }
+      _line += lines[i];
+    }
+    // Only its end is ever asked for, and a page with no line ends at all
+    // would otherwise be copied once for every piece of it.
+    if (_line.length > 1000) _line = _line.substring(_line.length - 500);
   }
 
   /// A line end, unless one was just written or nothing has been.
@@ -375,9 +530,17 @@ const carParts = 4;
 /// of [carPartLength] at most, cut at the end of a paragraph or a sentence
 /// where there is one, and never more than [carParts].
 ///
-/// A message with nothing of its own says which: passed on with nothing
-/// written above it, only earlier mail, or no text at all. Addresses of web
-/// pages are read as "link": one spelt out is a minute of noise.
+/// A message passed on with nothing written above it, or a few words
+/// (fewer than [shortNote]), is sent to be read: what was written, then
+/// "Forwarded message, from Dana Levi:" and that message's own words, its
+/// own history left out as this one's is. Under a real message of the
+/// sender's, the one passed on is not read.
+///
+/// A message with nothing of its own says which: an answer with only the
+/// earlier mail in it, or no text at all. One that only looks so, a memo
+/// that begins "From:", "Date:", "Subject:" under a subject that is no
+/// answer's, is read whole. Addresses of web pages are read as "link": one
+/// spelt out is a minute of noise.
 List<String> wordsForCar({
   required String subject,
   String? text,
@@ -389,37 +552,154 @@ List<String> wordsForCar({
   if (text == null && html == null) {
     // The preview is the start of the message run into one line, so the
     // history under a short reply is in it, with no lines to tell it by.
-    final history = _historyInLine.firstMatch(preview);
+    final history = _historyInLine(preview);
     final few = _forSpeech(ownWords(
-      text: history == null ? preview : preview.substring(0, history.start),
+      text: history < 0 ? preview : preview.substring(0, history),
     ).text);
     // Cut off wherever its server cut it, so it ends as unfinished.
-    said = few.isEmpty || history != null || RegExp(r'[.!?…:]$').hasMatch(few)
+    said = few.isEmpty || history >= 0 || RegExp(r'[.!?…:]$').hasMatch(few)
         ? few
         : '$few…';
   } else {
     final own = ownWords(text: text ?? '', html: html);
     final words = _forSpeech(own.text);
-    said = words.isNotEmpty
-        ? words
-        : own.forwarded || (own.history && isForwardSubject(topic))
-            ? 'A forwarded message, with nothing written above it.'
-            : own.history
-                ? 'Nothing new is written in this message, only the '
-                    'earlier ones.'
-                : 'This message has no text.';
+    final passedOn = own.forwarded || (own.history && isForwardSubject(topic));
+    final forwarded = passedOn &&
+            words.split(RegExp(r'\s+')).length < shortNote
+        ? _passedOn(own.earlier)
+        : null;
+    if (forwarded != null && forwarded.words.isNotEmpty) {
+      final lead = forwarded.from.isEmpty
+          ? 'Forwarded message:'
+          : 'Forwarded message, from ${forwarded.from}:';
+      said = [
+        if (words.isNotEmpty) words,
+        '$lead\n${forwarded.words}',
+      ].join('\n\n');
+    } else if (words.isNotEmpty) {
+      said = words;
+    } else if (passedOn) {
+      said = 'A forwarded message, with nothing written above it.';
+    } else if (!own.history) {
+      said = 'This message has no text.';
+    } else {
+      // Nothing above where the earlier mail seemed to start. Under an
+      // answer's subject that is what it is; under any other the message
+      // only looks like one, and is read.
+      final whole = isReplySubject(topic) ? '' : _forSpeech(own.whole);
+      said = whole.isNotEmpty
+          ? whole
+          : 'Nothing new is written in this message, only the earlier ones.';
+    }
   }
-  return _inParts(said.isEmpty ? topic : '$topic\n\n$said');
+  return partsForCar(said.isEmpty ? topic : '$topic\n\n$said');
 }
 
-/// Where the earlier mail starts in a preview, which has no line ends: the
-/// commonest three of what [ownWords] finds line by line. One cut off
-/// before its "wrote:" is not found, and is read.
-final _historyInLine = RegExp(
-  r'(?:^|\s)(?:On\s(?=.{0,160}?\d).{6,160}?\swrote:|'
-  r'[-_]{2,}\s*(?:Original Message|Forwarded [Mm]essage)\s*[-_]{2,}|'
-  r'(?:From|מאת):\s.{1,160}?\s(?:Sent|Date|נשלח|תאריך):\s)',
+/// The fewest words above a message passed on that are a message of the
+/// sender's own, under which the one passed on is not read out. Fewer are
+/// a note on it, "FYI" or "Can you look at this?", a signature included.
+const shortNote = 30;
+
+/// A header line over a message passed on: a word or two, a colon, and
+/// what it says. In any language, since the place was found by a mark.
+final _headerLine = RegExp(
+  r'^[^\s:>]{1,14}(?:\s[^\s:]{1,14})?\s*:(?:\s|$)',
 );
+
+/// The message passed on in [earlier] (see [OwnWords.earlier]): who it was
+/// from, by the "From:" line of the headers over it, and its own words for
+/// reading out. The other header lines are not read. A message that was
+/// itself only passing one on is followed down, twice at most.
+({String from, String words}) _passedOn(String earlier, [int depth = 0]) {
+  var lines = earlier.split('\n');
+  // Apple Mail passes a message on as a quote.
+  if (lines.every((l) => l.trim().isEmpty || _isQuoted(l))) {
+    lines = [for (final l in lines) _unquoted(l)];
+  }
+  var at = 0;
+  while (at < lines.length &&
+      (_bare(lines[at]).isEmpty ||
+          _bare(lines[at]) == _cutMark ||
+          _rule.hasMatch(_bare(lines[at])))) {
+    at++;
+  }
+  var from = '';
+  var headers = 0;
+  while (at < lines.length && headers < 10) {
+    final bare = _bare(lines[at]);
+    // A long list of names folded onto the next line.
+    final folded = headers > 0 && lines[at].startsWith(RegExp(r'[ \t]'));
+    if (!_headerLine.hasMatch(bare) && !(folded && bare.isNotEmpty)) break;
+    if (from.isEmpty && _headerFrom.hasMatch(bare)) {
+      from = bare
+          .substring(bare.indexOf(':') + 1)
+          .replaceAll(RegExp(r'<[^>]*>|\[mailto:[^\]]*\]|["“”]'), '')
+          .trim();
+    }
+    headers++;
+    at++;
+  }
+  final own = ownWords(text: lines.skip(at).join('\n'));
+  var words = _forSpeech(own.text);
+  if (words.isEmpty && own.earlier.isNotEmpty && depth < 2) {
+    final further = _passedOn(own.earlier, depth + 1);
+    if (further.words.isNotEmpty) return further;
+  }
+  if (words.isEmpty && own.history) words = _forSpeech(own.whole);
+  return (from: from, words: words);
+}
+
+final _marksInLine = RegExp(
+  r'(?:^|\s)[-_]{2,}\s*(?:Original Message|Forwarded [Mm]essage)\s*[-_]{2,}',
+);
+final _fromInLine = RegExp(r'(?:^|\s)(?:From|מאת):\s');
+final _onInLine = RegExp(r'(?:^|\s)On\s');
+
+/// Where the earlier mail starts in a preview, which has no line ends: the
+/// commonest three of what [ownWords] finds line by line, each asked for
+/// as much as it is there. -1 where none is found, and one cut off before
+/// its "wrote:" or its "Subject:" is not found, and is read.
+int _historyInLine(String preview) {
+  var at = _marksInLine.firstMatch(preview)?.start ?? -1;
+  int sooner(int found) => at < 0 || found < at ? found : at;
+
+  // "From:" with both "Sent:" or "Date:" and "Subject:" after it, or,
+  // since a preview often ends before the subject, with "Sent:" and the
+  // time of day. Without them, "From: Shanghai port To: Haifa Date: 12
+  // Jan" is a shipment.
+  for (final from in _fromInLine.allMatches(preview)) {
+    final after = preview.substring(
+      from.end,
+      from.end + 400 < preview.length ? from.end + 400 : preview.length,
+    );
+    final dated = RegExp(r'\s(?:Sent|Date|נשלח|תאריך):\s').hasMatch(after) &&
+        RegExp(r'\s(?:Subject|נושא):').hasMatch(after);
+    final sent = RegExp(r'\s(?:Sent|נשלח):\s.{0,60}?\b\d{1,2}:\d{2}\b');
+    if (dated || sent.hasMatch(after)) {
+      at = sooner(from.start);
+      break;
+    }
+  }
+
+  // "On … wrote:" with an address or the time of day in it, from the last
+  // "On" before the "wrote:" that has one.
+  for (final wrote in RegExp(r'\swrote:').allMatches(preview)) {
+    final first = wrote.start > 200 ? wrote.start - 200 : 0;
+    var found = -1;
+    for (final on in _onInLine.allMatches(preview, first)) {
+      if (on.start >= wrote.start) break;
+      final line = preview.substring(on.start, wrote.start);
+      if (RegExp(r'\d').hasMatch(line) && _byAMailProgram.hasMatch(line)) {
+        found = on.start;
+      }
+    }
+    if (found >= 0) {
+      at = sooner(found);
+      break;
+    }
+  }
+  return at;
+}
 
 /// [words] as they are best heard: an address of a web page as "link", and
 /// without the marks Outlook's plain text leaves for a picture or an
@@ -435,7 +715,10 @@ String _forSpeech(String words) => words
 
 const _more = ' … The rest is in MyEmail.';
 
-List<String> _inParts(String words) {
+/// [words] in parts of [carPartLength] at most, cut at the end of a
+/// paragraph or a sentence where there is one, and never more than
+/// [carParts]: past them the last part says there is more.
+List<String> partsForCar(String words) {
   final parts = <String>[];
   var rest = words.trim();
   while (rest.isNotEmpty && parts.length < carParts) {
