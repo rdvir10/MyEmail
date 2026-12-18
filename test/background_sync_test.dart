@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:myemail/data/account_store.dart';
+import 'package:myemail/data/auth/oauth_token.dart';
 import 'package:myemail/data/cache/cache_store.dart';
 import 'package:myemail/data/credential_store.dart';
 import 'package:myemail/data/imap/cached_imap_engine.dart';
@@ -214,6 +215,71 @@ void main() {
       expect(server.calls, isNot(contains('LIST')));
       expect(report.foldersScanned, 1, reason: 'the Inbox, as saved');
       expect(await cache.countMessages(account.id, 'INBOX'), 1);
+    });
+
+    group('a Microsoft account whose folders were listed lately', () {
+      // The push worker runs beside the app for hours. The app, in front,
+      // lists every account each minute; the worker walked each Microsoft
+      // mailbox again every five, and Microsoft allows four requests at
+      // once on a mailbox, the app's and the worker's together.
+      Future<Account> addMicrosoft() => engine.addOAuthAccount(
+            displayName: 'Hadco',
+            emailAddress: 'ron@hadco.example',
+            provider: MailProvider.outlook,
+            token: OAuthToken(
+              accessToken: 'access',
+              refreshToken: 'refresh',
+              expiresAt: DateTime.now().toUtc().add(const Duration(hours: 1)),
+            ),
+          );
+
+      BackgroundSync listedAgo(Duration ago) => BackgroundSync(
+            engine: engine,
+            notifier: notifier,
+            state: state,
+            listedAt: (_) => _now.subtract(ago),
+            clock: () => _now,
+          );
+
+      test('takes the list as written, and still syncs the Inbox', () async {
+        final account = await addMicrosoft();
+        server.calls.clear();
+        deliver(subject: 'Between listings');
+
+        final report =
+            await listedAgo(const Duration(seconds: 40)).run();
+
+        expect(server.calls, isNot(contains('LIST')));
+        expect(report.foldersScanned, 1, reason: 'the Inbox, as written');
+        expect(await cache.countMessages(account.id, 'INBOX'), 1);
+      });
+
+      test('walks as before where the list is older', () async {
+        await addMicrosoft();
+        server.calls.clear();
+
+        await listedAgo(BackgroundSync.listedLately).run();
+
+        expect(server.calls, contains('LIST'));
+      });
+
+      test('or dated ahead of now, a clock put back', () async {
+        await addMicrosoft();
+        server.calls.clear();
+
+        await listedAgo(const Duration(minutes: -1)).run();
+
+        expect(server.calls, contains('LIST'));
+      });
+
+      test('a Gmail account is listed as before', () async {
+        await addAccount();
+        server.calls.clear();
+
+        await listedAgo(const Duration(seconds: 40)).run();
+
+        expect(server.calls, contains('LIST'));
+      });
     });
 
     test('with no folder list saved yet, asks for one all the same', () async {

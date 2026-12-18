@@ -52,6 +52,33 @@ void main() {
 
   test('nothing stored reads as nothing', () {
     expect(store.read('acct'), isNull);
+    expect(store.writtenAt('acct'), isNull);
+  });
+
+  test('says when it was written, for the background worker, and forgets '
+      'that with the list', () async {
+    // The push worker takes a Microsoft list the app wrote moments ago
+    // rather than walking the mailbox beside the app: see
+    // BackgroundSync.listedLately.
+    final before = DateTime.now();
+    await store.write('acct', const [
+      RemoteFolder(path: 'INBOX', role: FolderRole.inbox),
+    ]);
+
+    final at = store.writtenAt('acct')!;
+    expect(at.isBefore(before.subtract(const Duration(seconds: 1))), isFalse);
+    expect(at.isAfter(DateTime.now().add(const Duration(seconds: 1))),
+        isFalse);
+    // Read again as another isolate reads it, from what was written.
+    final elsewhere = PrefsFolderListStore(
+      await SharedPreferencesWithCache.create(
+        cacheOptions: const SharedPreferencesWithCacheOptions(),
+      ),
+    );
+    expect(elsewhere.writtenAt('acct'), at);
+
+    await store.delete('acct');
+    expect(store.writtenAt('acct'), isNull);
   });
 
   group('a stored list that cannot be read is treated as none', () {
