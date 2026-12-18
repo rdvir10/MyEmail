@@ -266,15 +266,17 @@ void main() {
 
     test('and one that will not post the phone\'s either says so, as it '
         'always did', () async {
-      plugin.refusesAll = true;
+      plugin.refusesMessages = true;
       await expectLater(
         notifier.showNewMail(
           account: account,
           folder: inbox,
-          notifications: [MailNotification.forMessage(message)],
+          notifications: [forCar()],
         ),
         throwsStateError,
       );
+      expect(plugin.tried, [message.id, message.id],
+          reason: 'both forms, and nothing after');
     });
   });
 
@@ -501,8 +503,9 @@ class _Plugin implements FlutterLocalNotificationsPlugin {
   /// A phone whose Android throws at a conversation.
   bool refusesConversations = false;
 
-  /// And one that throws at anything.
-  bool refusesAll = false;
+  /// And one that throws at any message's row, though not at the summary
+  /// over them.
+  bool refusesMessages = false;
 
   @override
   Future<bool?> initialize({
@@ -531,7 +534,7 @@ class _Plugin implements FlutterLocalNotificationsPlugin {
   }) async {
     final android = notificationDetails!.android!;
     tried.add(android.tag);
-    if (refusesAll ||
+    if ((refusesMessages && android.tag != null) ||
         (refusesConversations &&
             android.styleInformation is MessagingStyleInformation)) {
       throw StateError('not shown');

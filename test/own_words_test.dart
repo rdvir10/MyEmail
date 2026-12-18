@@ -486,15 +486,13 @@ void main() {
     });
 
     test('a bank\'s notice, its From, To and Date in a table', () {
+      const html = '<table><tr><td>From:</td><td>Account 123</td></tr>'
+          '<tr><td>To:</td><td>Dana Levi</td></tr>'
+          '<tr><td>Date:</td><td>12 January 2026</td></tr></table>'
+          '<p>Thank you for banking with us.</p>';
+      expect(ownWords(text: '', html: html).history, isFalse);
       expect(
-        wordsForCar(
-          subject: 'Transfer made',
-          text: '',
-          html: '<table><tr><td>From:</td><td>Account 123</td></tr>'
-              '<tr><td>To:</td><td>Dana Levi</td></tr>'
-              '<tr><td>Date:</td><td>12 January 2026</td></tr></table>'
-              '<p>Thank you for banking with us.</p>',
-        ),
+        wordsForCar(subject: 'Transfer made', text: '', html: html),
         [
           'Transfer made\n\nFrom: Account 123\nTo: Dana Levi\n'
               'Date: 12 January 2026\nThank you for banking with us.',
@@ -674,14 +672,20 @@ void main() {
             'rgb(204,204,204);padding-left:1ex">Lunch?</blockquote>',
         '<blockquote style="border-left-width:1px;border-left-style:solid">'
             'Lunch?</blockquote>',
-        '<div>On Thu, 22 Oct 2026 at 10:00, Dana Levi '
-            '&lt;dana@example.com&gt; wrote:</div>'
-            '<blockquote>Lunch?</blockquote>',
       ]) {
         final own = ownWords(text: '', html: '<div>Fine.</div>$quote');
         expect(own.text, 'Fine.', reason: quote);
         expect(own.history, isTrue, reason: quote);
       }
+      // Under the line that introduces one, with nothing else to say so,
+      // and the sender's words going on after it.
+      final under = ownWords(
+        text: '',
+        html: '<div>Fine.</div><div>On 22 Oct 2026, Dana Levi wrote:</div>'
+            '<blockquote>Lunch?</blockquote><div>See you.</div>',
+      );
+      expect(under.text, 'Fine.\nSee you.');
+      expect(under.history, isTrue);
     });
 
     test('the text part, where the HTML has no words in it', () {
