@@ -5025,7 +5025,15 @@ class _Copies {
           synced,
     };
     differing.removeWhere((d) => !there.contains(d['key']));
-    left.removeWhere((key, _) => !there.contains(key));
+    // A leave stands while its pair is only held (a write refused, moved
+    // out of Contacts): forgotten, a later merge would act on what Ron left.
+    final onHold = {
+      for (final l in rows)
+        if (!l.isPaired && l.googleName != null) ?l.graphId,
+    };
+    left.removeWhere(
+      (key, _) => !there.contains(key) && !onHold.contains(key),
+    );
     people = 0;
     extras = 0;
     notSynced = groups

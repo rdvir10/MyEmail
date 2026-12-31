@@ -1085,6 +1085,11 @@ enum ContactReviewReason {
   /// It names a held contact.
   matchHeld,
 
+  /// Ron said it is the same person as that contact, and it could not be
+  /// carried out as he was shown it: one of them has another name since, or
+  /// that contact is paired otherwise, on hold, or gone on one side.
+  answerOutdated,
+
   /// It names a contact whose family name is another: a unique email or
   /// mobile does, or MyEmail's own link (the hidden tag) does.
   namesDisagree,
@@ -3153,7 +3158,7 @@ class _Planner {
         // Not what Ron was shown any more: the answer goes, and the item is
         // made anew with the same match. Never by the new-contact rules,
         // which could copy to Gmail a contact he said is there already.
-        ContactAnswerOutcome askAgain(ContactReviewReason reason) {
+        ContactAnswerOutcome askAgain() {
           final row = rh;
           if (row == null ||
               (row.state == ContactLinkState.held &&
@@ -3163,7 +3168,7 @@ class _Planner {
               h,
               row,
               _stillThere(g, answer.candidates),
-              reason,
+              ContactReviewReason.answerOutdated,
             );
             row?.done = true;
           }
@@ -3178,7 +3183,7 @@ class _Planner {
           final synced = rg!.graphId!;
           if (rh?.done == true) return dropped;
           if (spare == null || spare.synced != synced) {
-            return askAgain(ContactReviewReason.matchPaired);
+            return askAgain();
           }
           if (rg.state != ContactLinkState.paired ||
               _isGone(ContactSide.graph, synced) ||
@@ -3186,11 +3191,11 @@ class _Planner {
             // Its pair is held, or the synced contact has gone: waiting,
             // the item could not be answered otherwise, for as long as that
             // lasts.
-            return askAgain(ContactReviewReason.matchHeld);
+            return askAgain();
           }
           // So he is where one has another name since he was shown them.
           if (!_stillNamed(h, spare, g)) {
-            return askAgain(ContactReviewReason.namesDisagree);
+            return askAgain();
           }
           _hold(
             ContactSide.graph,
@@ -3207,7 +3212,7 @@ class _Planner {
         // Paired by another answer this run, or the pair it was a spare of
         // has ended.
         if (rg?.done == true || spare != null) {
-          return askAgain(ContactReviewReason.sameName);
+          return askAgain();
         }
         final keep = rg ?? rh;
         final other = rg != null && rh != null && rg != rh ? rh : null;
@@ -4329,7 +4334,7 @@ class _Planner {
           id,
           row,
           _stillThere(to.googleName!, spare.candidates),
-          ContactReviewReason.namesDisagree,
+          ContactReviewReason.answerOutdated,
         );
         row.done = true;
         continue;

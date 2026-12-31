@@ -9202,9 +9202,42 @@ void main() {
       );
     });
 
+    test("a name an earlier spare left in the notes outlives Ron's choice of "
+        "another's notes", () async {
+      final a = await spareAnn({
+        'emailAddresses': [
+          {'address': 'ann@example.com', 'name': 'x'},
+        ],
+      }, given: 'Nan', surname: 'Miller');
+      h.graph.editFromOutlook(a.synced, {
+        'nickName': 'Annie',
+        'personalNotes': 'Two dogs',
+      });
+      await h.later();
+      await h.sync.answerMatches(ask(await only()));
+      await h.sync.syncNow();
+      final second = h.graph.seed({
+        ...outlook('Nan', 'Miller', email: 'ann@example.com'),
+        'personalNotes': 'Likes golf',
+      });
+      await h.later();
+      await h.sync.answerMatches(ask(await only()));
+      await h.sync.syncNow();
+      final listed = (await h.status()).copies.differing.single;
+      await h.sync.answerCopies(a.synced, second, listed.version);
+      await h.sync.syncNow();
+      expect(h.graph.contact(second), isNull);
+      expect(
+        h.graph.contact(a.synced)!['personalNotes'],
+        'Likes golf\nOther name: Nan Miller',
+      );
+    });
+
     test('a copy Ron left stays at a later merge, though a spare settled '
-        'what differed', () async {
-      h.google.seed(person('Ann', 'Cole', email: 'ann@example.com'));
+        'what differed and the pair was held meanwhile', () async {
+      final gmail = h.google.seed(
+        person('Ann', 'Cole', email: 'ann@example.com'),
+      );
       for (final notes in ['Two dogs', 'Likes golf']) {
         h.graph.seed({
           ...outlook('Ann', 'Cole', email: 'ann@example.com'),
@@ -9226,6 +9259,27 @@ void main() {
       await h.sync.answerMatches(ask(await only()));
       await h.sync.syncNow();
       expect(h.graph.contact(spare), isNull);
+      // One Gmail edit refused, so the pair is held, then well again.
+      h.answer = (r) => r.method == 'PATCH' &&
+              r.url.path.endsWith('/me/contacts/${listed.key}')
+          ? http.Response('{"error":{"code":"ErrorInvalidRequest"}}', 400)
+          : null;
+      h.google.editFromGmail(gmail, {
+        'nicknames': [
+          {'value': 'Annie'},
+        ],
+      });
+      await h.later();
+      expect((await h.links()).any((l) =>
+          l.reason == ContactHeldReason.refused), isTrue);
+      h.answer = null;
+      h.google.editFromGmail(gmail, {
+        'nicknames': [
+          {'value': 'Anny'},
+        ],
+      });
+      await h.later();
+      expect((await h.status()).copies.people, 0);
       // Bo's copies, merged when Ron asks: Ann's stays.
       h.google.seed(person('Bo', 'Dale', email: 'bo@example.com'));
       final bo = [

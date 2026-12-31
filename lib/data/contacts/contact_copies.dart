@@ -262,6 +262,14 @@ CopiesMerge mergeCopies(
 /// How a name of a copy's is kept in the synced copy's notes.
 const _otherName = 'Other name: ';
 
+/// The names an earlier merge kept in [notes].
+List<String> _otherNamesIn(Object? notes) => [
+  if (notes is String)
+    for (final line in notes.split(RegExp(r'\r?\n')))
+      if (line.trim().startsWith(_otherName))
+        line.trim().substring(_otherName.length),
+];
+
 /// The names of [c], a copy because Ron said so, that the synced copy
 /// [kept] does not hold: the name parts are not compared, nor what it is
 /// shown under, and either would go with the copy.
@@ -290,10 +298,7 @@ List<String> _otherNames(OutlookCopy c, OutlookCopy kept) {
     nameOf(kept),
     for (final p in ['displayName', 'nickName', 'companyName']) kept.json[p],
     // One an earlier merge kept there.
-    if (kept.json['personalNotes'] case final String notes)
-      for (final line in notes.split(RegExp(r'\r?\n')))
-        if (line.trim().startsWith(_otherName))
-          line.trim().substring(_otherName.length),
+    ..._otherNamesIn(kept.json['personalNotes']),
   ].map((s) => ' ${words(s).join(' ')} ').toList();
   bool said(String name) {
     final all = words(name);
@@ -730,9 +735,17 @@ class _Merger {
   /// neither it nor a copy gives it one, the others as lines after its
   /// notes. Never compared: there is no choice to make of them.
   void _keepNames() {
+    // As it will be: Ron's answer may take the place of the notes or the
+    // nickname that held one.
+    final now = OutlookCopy(id: kept.id, json: {...kept.json, ...patch});
     final names = <String>{
+      // Those an earlier merge kept in the notes he now replaces.
+      if (patch.containsKey('personalNotes'))
+        ..._otherNamesIn(
+          kept.json['personalNotes'],
+        ).where((n) => !_otherNamesIn(patch['personalNotes']).contains(n)),
       for (final c in others)
-        if (sure.contains(c.id)) ..._otherNames(c, kept),
+        if (sure.contains(c.id)) ..._otherNames(c, now),
     }.toList();
     if (names.isEmpty) return;
     bool none(Object? v) => _string(v)?.trim().isEmpty ?? true;
