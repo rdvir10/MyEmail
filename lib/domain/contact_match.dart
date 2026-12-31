@@ -59,7 +59,13 @@ class ContactMatch {
         continue;
       } else if (b == null) {
         adds.add((f, _said(f, a)));
-      } else if (!norm.same(f, a, b) && _words(f, a) != _words(f, b)) {
+      } else if (f.kind == ContactValueKind.address
+          ? !norm.same(f, a, b) &&
+                !ContactNormaliser.sameAddressWords(
+                  b as ContactAddress,
+                  a as ContactAddress,
+                )
+          : !norm.same(f, a, b) && _words(f, a) != _words(f, b)) {
         differs.add((f, _said(f, a), _said(f, b)));
       }
     }
@@ -129,13 +135,9 @@ class ContactMatch {
     return words.isEmpty ? null : words.join(' ');
   }
 
-  /// [v] by its words alone, in any order for an address, which the two
-  /// sides often split into fields differently.
-  static String _words(ContactField f, Object v) {
-    final words = _split(SyncedContact.describe(f, v));
-    if (f.kind == ContactValueKind.address) words.sort();
-    return words.join(' ');
-  }
+  /// [v] by its words alone.
+  static String _words(ContactField f, Object v) =>
+      _split(SyncedContact.describe(f, v)).join(' ');
 
   static List<String> _split(String s) => [
     for (final w in s.toLowerCase().split(

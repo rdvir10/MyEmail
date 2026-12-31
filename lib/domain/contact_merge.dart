@@ -427,15 +427,10 @@ class ContactMergeDraft {
             ]) &&
             same(_split(x.shown), _split(y.shown));
       case ContactValueKind.address:
-        final x = a! as ContactAddress;
-        final y = b! as ContactAddress;
-        final country = ContactNormaliser.countryKey(y.country);
-        List<String> words(ContactAddress c) => _split(
-          [c.street, c.city, c.region, c.postalCode].nonNulls.join(' '),
+        return ContactNormaliser.sameAddressWords(
+          a! as ContactAddress,
+          b! as ContactAddress,
         );
-        return (country == null ||
-                country == ContactNormaliser.countryKey(x.country)) &&
-            same(words(x)..sort(), words(y)..sort());
       default:
         return false;
     }

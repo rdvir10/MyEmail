@@ -80,6 +80,159 @@ void main() {
       );
     });
 
+    test('an address however it is split, its country in any part too', () {
+      // Every way to put the parts, in order, into Outlook's or Gmail's.
+      const said = ['1 Elm St', 'Troy', 'NY', '12180'];
+      for (final country in ['United States of America', 'USA', 'US']) {
+        final whole = us(
+          said[0],
+          said[1],
+          region: said[2],
+          zip: said[3],
+          country: country,
+        );
+        final parts = [...said, country];
+        var ways = 0;
+        for (var bits = 0; bits < 16; bits++) {
+          final lumps = <String>[parts.first];
+          for (var i = 1; i < 5; i++) {
+            (bits >> (i - 1)) & 1 == 1
+                ? lumps.add(parts[i])
+                : lumps.last = '${lumps.last}, ${parts[i]}';
+          }
+          String? at(int i) => i < lumps.length ? lumps[i] : null;
+          final other = ContactAddress.of(
+            street: at(0),
+            city: at(1),
+            region: at(2),
+            postalCode: at(3),
+            country: at(4),
+          )!;
+          if (other == whole) continue;
+          ways++;
+          // The whole one is marked, on either side, and nothing kept.
+          expect(clean(work, whole, other).graph.address(work), whole);
+          expect(clean(work, other, whole).google.address(work), whole);
+          final d = draft(c({work: whole}), c({work: other}))!;
+          expect(d.merge({work: graph})!.kept, isEmpty, reason: '$lumps');
+        }
+        expect(ways, 15);
+      }
+    });
+
+    test('a country written otherwise in a lump is the same one, another '
+        'is not', () {
+      clean(work, split, us('1 Elm St, Troy, NY 12180, U.S.A.', '',
+          country: null));
+      clean(work, split, us('1 Elm St', 'Troy, NY 12180, United States',
+          country: null));
+      final canada = us('1 Elm St, Troy, NY 12180, Canada', '', country: null);
+      final d = draft(c({work: split}), c({work: canada}))!;
+      expect(d.merge({work: google})!.kept, hasLength(1));
+      // Its country written twice, in the lump and by itself.
+      clean(work, split, us('1 Elm St, Troy, NY 12180, USA', ''));
+      // A state is no country.
+      final ga = us('1 Elm St', 'Rome', region: 'Georgia', country: null);
+      final rome = us('1 Elm St', 'Rome', country: null);
+      final e = draft(c({work: rome}), c({work: ga}))!;
+      expect(e.merge({work: google})!.kept, hasLength(1));
+    });
+
+    test('a state is never taken for the country of the other', () {
+      for (final (state, country) in [
+        ('CA', 'Canada'),
+        ('DE', 'Germany'),
+        ('IN', 'India'),
+        ('Georgia', 'Georgia'),
+      ]) {
+        final a = us('1 Elm St', 'Troy', region: state, country: null);
+        final lump = us('1 Elm St, Troy, $state', '', country: null);
+        final b = us('1 Elm St', 'Troy', country: country);
+        for (final g in [a, lump]) {
+          final d = draft(c({work: g}), c({work: b}))!;
+          for (final pick in [google, graph]) {
+            expect(d.merge({work: pick})!.kept, hasLength(1), reason: state);
+          }
+        }
+      }
+    });
+
+    test('a country not the United States only after other words, and only '
+        'by its own name', () {
+      void apart(ContactAddress a, ContactAddress b) {
+        final d = draft(c({work: a}), c({work: b}))!;
+        expect(d.merge({work: google})!.kept, hasLength(1));
+      }
+
+      ContactAddress uk(String street, {String? city, String? region}) =>
+          ContactAddress.of(
+            street: street,
+            city: city,
+            region: region,
+            country: 'United Kingdom',
+          )!;
+      apart(
+        uk('1 High St', city: 'Newport', region: 'England'),
+        uk('1 High St', city: 'Newport', region: 'Wales'),
+      );
+      apart(
+        uk('1 High St', city: 'Newport'),
+        uk('1 High St, Newport, Wales'),
+      );
+      apart(
+        ContactAddress.of(street: '1 Elm St', country: 'Lebanon')!,
+        ContactAddress.of(street: '1 Elm St', city: 'Lebanon')!,
+      );
+      apart(
+        ContactAddress.of(street: '1 Elm St', country: 'Panama')!,
+        ContactAddress.of(
+          street: '1 Elm St',
+          city: 'Panama',
+          country: 'Panama',
+        )!,
+      );
+      for (final said in ['UK', 'United Kingdom']) {
+        clean(
+          work,
+          uk('1 High St', city: 'Newport'),
+          ContactAddress.of(street: '1 High St, Newport, $said')!,
+        );
+      }
+      clean(
+        work,
+        ContactAddress.of(
+          street: '5 Dizengoff St',
+          city: 'Tel Aviv',
+          country: 'Israel',
+        )!,
+        ContactAddress.of(street: '5 Dizengoff St', city: 'Tel Aviv, Israel')!,
+      );
+    });
+
+    test('a run of words may stand elsewhere, but numbers not trade places',
+        () {
+      ContactAddress at(String street) => us(street, 'Troy, NY 12180');
+      void same(String a, String b) => clean(work, at(a), at(b));
+      void other(String a, String b) {
+        final d = draft(c({work: at(a)}), c({work: at(b)}))!;
+        expect(d.merge({work: google})!.kept, hasLength(1), reason: '$a / $b');
+        expect(d.merge({work: graph})!.kept, hasLength(1), reason: '$a / $b');
+      }
+
+      same('Suite 150 6800 Elm Way', '6800 Elm Way, Suite 150');
+      same('Building #8 Page & Hill Ave', 'Page & Hill Ave, Building #8');
+      same('555-010-22 00, 34 W. Elm Pike Ext1012',
+          '34 W. Elm Pike, Ext1012, 555-010-22 00');
+      other('12 Oak St Apt 3', '3 Oak St Apt 12');
+      other('Apt 3, 12 Oak St', 'Apt 12, 3 Oak St');
+      other('North Oak St East', 'East Oak St North');
+      other('1 Oak St Bldg 1 Apt 2', '2 Oak St Bldg 1 Apt 1');
+      other('12 East Elm St, Apt 3 East', '3 East Elm St, Apt 12 East');
+      other('555-1000 Ext12, 556-2000 Ext34', '555-1000 Ext34, 556-2000 Ext12');
+      // The same word twice is no matter where nothing moved.
+      same('12 East Elm St, Apt 3 East', '12 East Elm St Apt 3 East');
+    });
+
     test('a word more, or a country the other lacks, is still kept', () {
       final flat = us('1 Elm St Flat 2', 'Troy, NY 12180');
       final d = draft(c({work: split}), c({work: flat}))!;

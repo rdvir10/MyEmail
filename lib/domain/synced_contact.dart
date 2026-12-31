@@ -731,6 +731,99 @@ class ContactNormaliser {
     return countryCodeFor(country!) ?? key;
   }
 
+  /// Whether [a] says all [b] does: the very same words, however each is
+  /// split into parts, though a run of them may stand elsewhere, a suite
+  /// before the street, say. An address book often holds a whole address,
+  /// its country too, in the street or the city. The country may be
+  /// written otherwise (US, United States), but not be another, nor one
+  /// that [a] lacks.
+  static bool sameAddressWords(ContactAddress a, ContactAddress b) {
+    final x = _apart(a, b.country);
+    final y = _apart(b, a.country);
+    return (y.country == null || y.country == x.country) &&
+        _sameRuns(x.words, y.words);
+  }
+
+  /// [a]'s words, and its country as [countryKey] gives it, which may be
+  /// written at the end of the last part there is: there only the United
+  /// States is taken as one, or [other], the country of the address
+  /// compared, by its name after other words. CA or Georgia is a state,
+  /// Lebanon by itself a town, and Wales more than the United Kingdom.
+  static ({List<String> words, String? country}) _apart(
+    ContactAddress a,
+    String? other,
+  ) {
+    final own = countryKey(a.country);
+    final words = [
+      for (final p in [a.street, a.city, a.region, a.postalCode])
+        ..._wordsOf(p),
+    ];
+    final last = _wordsOf(
+      a.postalCode ?? a.region ?? a.city ?? a.street,
+    ).length;
+    for (var n = last < 5 ? last : 5; n > 0; n--) {
+      final end = words.sublist(words.length - n);
+      for (final said in {end.join(' '), end.join()}) {
+        final key = countryKey(said);
+        final country = own == null
+            ? key == 'US' || key == countryKey(other)
+            : key == own;
+        if (!country || key != 'US' && (n == last || !_byName(said))) {
+          continue;
+        }
+        return (words: words.sublist(0, words.length - n), country: key);
+      }
+    }
+    return (words: words, country: own);
+  }
+
+  static bool _byName(String said) =>
+      said == 'uk' ||
+      said.length > 2 &&
+          !const {
+            'georgia',
+            'england',
+            'scotland',
+            'wales',
+            'northern ireland',
+            'northernireland',
+          }.contains(said);
+
+  /// Whether [a] and [b] are the same words, in order but for whole runs
+  /// that moved: each word still follows, or is followed by, the word it
+  /// does in the other. So the 12 and the 3 of "12 Oak St Apt 3" cannot
+  /// trade places. Where a word is there twice that cannot be told, and
+  /// the order must be the same. One word such as ext1012 may stand
+  /// anywhere: it says by itself what it is.
+  static bool _sameRuns(List<String> a, List<String> b) {
+    const same = ListEquality<String>();
+    if (a.isEmpty || a.length != b.length) return false;
+    if (same.equals(a, b)) return true;
+    if (a.toSet().length != a.length) return false;
+    if (!same.equals([...a]..sort(), [...b]..sort())) return false;
+    final labelled = RegExp(r'^\p{L}{3,}\d+$', unicode: true);
+    final free = a.where(labelled.hasMatch).length == 1;
+    Set<String> beside(List<String> words, String w) => {
+      for (var i = 0; i < words.length; i++)
+        if (words[i] == w) ...[
+          '<${i == 0 ? '' : words[i - 1]}',
+          '>${i == words.length - 1 ? '' : words[i + 1]}',
+        ],
+    };
+    return a.every(
+      (w) =>
+          free && labelled.hasMatch(w) ||
+          beside(a, w).intersection(beside(b, w)).any((n) => n.length > 1),
+    );
+  }
+
+  static List<String> _wordsOf(String? s) => [
+    for (final w in (s ?? '').toLowerCase().split(
+      RegExp(r'[^\p{L}\p{N}\p{M}]+', unicode: true),
+    ))
+      if (w.isNotEmpty) w,
+  ];
+
   static String? addressKey(ContactAddress? a) {
     if (a == null) return null;
     final parts = [

@@ -4829,7 +4829,7 @@ String _lookLine(ContactSyncLook l, String graphName) {
         ContactReviewReason.answerOutdated =>
           'You said it is the same person as $named, but something changed '
               'before the sync got to it: a name, or how that contact is '
-              'synced. Nothing was done.',
+              'synced. Nothing was deleted.',
         // Raised for a match by email or mobile, and for MyEmail's own
         // link naming a contact under another name (a copy typed over as
         // someone else, found after a reinstall): the line fits both.
