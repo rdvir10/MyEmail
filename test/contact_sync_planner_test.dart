@@ -108,7 +108,7 @@ void main() {
     List<ContactJournalEntry> journal = const [],
     List<ContactBinInput> bin = const [],
     List<ContactAnswer> answers = const [],
-    Map<String, String> spares = const {},
+    Map<String, ContactSpare> spares = const {},
     int? expectedGoogle,
     int? expectedGraph,
   }) => planContactSync(
@@ -4546,10 +4546,19 @@ void main() {
         state: ContactLinkState.held,
         reason: ContactHeldReason.waiting,
       );
-      ContactAnswer same(String google, String graph) => ContactAnswer(
-        ContactAnswerKind.samePerson,
-        googleName: google,
-        graphId: graph,
+      ContactAnswer same(String google, String graph, {ContactSpare? spare}) =>
+          ContactAnswer(
+            ContactAnswerKind.samePerson,
+            googleName: google,
+            graphId: graph,
+            spare: spare,
+          );
+      // Shown as a spare of Ann's, H1.
+      final ofAnn = ContactSpare.of(
+        synced: 'H1',
+        spare: other,
+        syncedDetails: ann,
+        google: ann,
       );
 
       test('a Hadco contact is a spare copy of the synced one, whatever they '
@@ -4561,9 +4570,9 @@ void main() {
             link(1, 'people/c1', 'H1', base: ann),
             waiting(2, graph: 'H2'),
           ],
-          answers: [same('people/c1', 'H2')],
+          answers: [same('people/c1', 'H2', spare: ofAnn)],
         );
-        expect(plan.spares, {'H2': 'H1'});
+        expect(plan.spares, {'H2': ofAnn});
         final held = byLink(plan, 2)!;
         expect(held.state, ContactLinkState.held);
         expect(held.reason, ContactHeldReason.duplicate);
@@ -4591,7 +4600,7 @@ void main() {
             link(1, 'people/c1', 'H1', base: ann),
             waiting(2, graph: 'H2'),
           ],
-          answers: [same('people/c1', 'H2')],
+          answers: [same('people/c1', 'H2', spare: ofAnn)],
         );
         expect(plan.spares, isEmpty);
         expect(plan.answers.single, ContactAnswerOutcome.dropped);
@@ -4614,9 +4623,9 @@ void main() {
               reason: ContactHeldReason.duplicate,
             ),
           ],
-          spares: {'H2': 'H1'},
+          spares: {'H2': ofAnn},
         );
-        expect(plan.spares, {'H2': 'H1'});
+        expect(plan.spares, {'H2': ofAnn});
         expect(plan.duplicates.single.graphCopies, ['H2']);
       });
 
@@ -4635,7 +4644,7 @@ void main() {
               reason: ContactHeldReason.duplicate,
             ),
           ],
-          spares: {'H2': 'H1'},
+          spares: {'H2': ofAnn},
         );
         expect(plan.spares, isEmpty);
       });
@@ -4657,7 +4666,7 @@ void main() {
       });
 
       test('two Hadco contacts for one Gmail contact at once: the first is '
-          'paired, the second waits for the next run', () {
+          'paired, the second asked again, never taken as a spare', () {
         final plan = run(
           google: [g('people/c1', ann)],
           graph: [h('H1', other), h('H2', other)],
@@ -4671,8 +4680,112 @@ void main() {
         expect(byGoogle(plan, 'people/c1')!.graphId, 'H1');
         expect(
           plan.answers,
-          [ContactAnswerOutcome.applied, ContactAnswerOutcome.waiting],
+          [ContactAnswerOutcome.applied, ContactAnswerOutcome.dropped],
         );
+        expect(plan.spares, isEmpty);
+      });
+
+      test('paired since he answered, one he was not shown as a spare is '
+          'asked again', () {
+        final plan = run(
+          google: [g('people/c1', ann)],
+          graph: [h('H1', ann), h('H2', other)],
+          links: [
+            link(1, 'people/c1', 'H1', base: ann),
+            waiting(2, graph: 'H2'),
+          ],
+          answers: [same('people/c1', 'H2')],
+        );
+        expect(plan.spares, isEmpty);
+        expect(plan.answers.single, ContactAnswerOutcome.dropped);
+        expect(plan.reviews.single.kind, ContactReviewKind.newContact);
+      });
+
+      for (final reason in [
+        ContactHeldReason.refused,
+        ContactHeldReason.changeBrake,
+        ContactHeldReason.movedOut,
+      ]) {
+        test('the pair held (${reason.name}): it keeps its pair, and the '
+            'answer waits, or is asked again', () {
+          ContactSyncPlan plan(ContactSpare? spare) => run(
+            google: [g('people/c1', ann)],
+            graph: [
+              if (reason != ContactHeldReason.movedOut) h('H1', ann),
+              h('H2', other),
+            ],
+            links: [
+              link(
+                1,
+                'people/c1',
+                'H1',
+                base: ann,
+                state: ContactLinkState.held,
+                reason: reason,
+              ),
+              waiting(2, graph: 'H2'),
+            ],
+            answers: [same('people/c1', 'H2', spare: spare)],
+          );
+          for (final (spare, outcome) in [
+            (ofAnn, ContactAnswerOutcome.waiting),
+            (null, ContactAnswerOutcome.dropped),
+          ]) {
+            final p = plan(spare);
+            expect(p.answers.single, outcome);
+            expect(byGoogle(p, 'people/c1')?.graphId ?? 'H1', 'H1');
+            expect(p.links.any((l) => l.alsoRemove.contains(1)), isFalse);
+          }
+        });
+      }
+
+      test('a spare not merged yet stays one while its pair is held', () {
+        final plan = run(
+          google: [g('people/c1', ann)],
+          graph: [h('H1', ann), h('H2', other)],
+          links: [
+            link(
+              1,
+              'people/c1',
+              'H1',
+              base: ann,
+              state: ContactLinkState.held,
+              reason: ContactHeldReason.refused,
+            ),
+            link(
+              2,
+              null,
+              'H2',
+              base: other,
+              state: ContactLinkState.held,
+              reason: ContactHeldReason.duplicate,
+            ),
+          ],
+          spares: {'H2': ofAnn},
+        );
+        expect(plan.spares, {'H2': ofAnn});
+        expect(plan.reviews, isEmpty);
+      });
+
+      test('a Gmail contact of another name is left out, and stays so', () {
+        final bo = person(given: 'Bo', family: 'Dale', emails: ['b@x.example']);
+        final plan = run(
+          google: [g('people/c1', ann), g('people/c2', bo)],
+          graph: [h('H1', ann)],
+          links: [
+            link(1, 'people/c1', 'H1', base: ann),
+            link(
+              2,
+              'people/c2',
+              null,
+              base: bo,
+              state: ContactLinkState.held,
+              reason: ContactHeldReason.waiting,
+            ),
+          ],
+          answers: [same('people/c2', 'H1')],
+        );
+        expect(byLink(plan, 2)!.reason, ContactHeldReason.leftOut);
       });
     });
 

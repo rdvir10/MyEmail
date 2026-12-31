@@ -8852,17 +8852,259 @@ void main() {
       expect(h.graph.contact(a.synced)!['givenName'], 'Ann');
     });
 
-    test('Same person tapped on the item itself does the same', () async {
+    /// The first merge write to [synced] refused once, by a server error.
+    void failOnce(String synced) {
+      var failed = false;
+      h.answer = (r) {
+        if (failed ||
+            r.method != 'PATCH' ||
+            !r.url.path.endsWith('/me/contacts/$synced')) {
+          return null;
+        }
+        failed = true;
+        return http.Response('{"error":{"code":"generalException"}}', 400);
+      };
+    }
+
+    test('renamed to someone else while listed, it is shown by its new name, '
+        'and what was shown before is refused', () async {
+      final a = await spareAnn({'jobTitle': 'Buyer'});
+      final shown = ask(await only());
+      h.graph.editFromOutlook(a.spare, {
+        'givenName': 'Dana',
+        'surname': 'Reyes',
+        'displayName': 'Dana Reyes',
+      });
+      await h.later();
+      final now = await only();
+      expect(now.title, 'Dana Reyes');
+      expect(now.matches[a.google]!.match.likely, isFalse);
+      await expectLater(
+        h.sync.answerMatches(shown),
+        throwsA(isA<ContactSyncRefused>()),
+      );
+    });
+
+    test('renamed after the answer, before the run reads it: asked again, '
+        'not deleted', () async {
       final a = await spareAnn({'jobTitle': 'Buyer'});
       final look = await only();
-      await h.sync.answerLook(
-        look.id,
-        ContactSyncChoice.samePerson,
-        candidateId: a.google,
-      );
+      h.graph.editFromOutlook(a.spare, {
+        'givenName': 'Dana',
+        'surname': 'Reyes',
+        'displayName': 'Dana Reyes',
+      });
+      await h.sync.answerMatches(ask(look));
+      await h.sync.syncNow();
+      await h.later();
+      expect(h.graph.contact(a.spare), isNotNull);
+      expect(h.graph.contact(a.synced)!['nickName'], isNull);
+    });
+
+    test('renamed after a merge that failed: a new contact again, not '
+        'merged', () async {
+      final a = await spareAnn({'jobTitle': 'Buyer'});
+      failOnce(a.synced);
+      await h.sync.answerMatches(ask(await only()));
+      await h.sync.syncNow();
+      expect(h.graph.contact(a.spare), isNotNull);
+      h.graph.editFromOutlook(a.spare, {
+        'givenName': 'Dana',
+        'surname': 'Reyes',
+        'displayName': 'Dana Reyes',
+        'emailAddresses': [
+          {'address': 'dana@example.com', 'name': 'Dana'},
+        ],
+      });
+      await h.later();
+      final status = await h.later();
+      expect(status.halt, isNull);
+      expect(h.graph.contact(a.spare), isNotNull);
+      expect(h.graph.contact(a.synced)!['jobTitle'], isNull);
+      // Nobody's match now: synced as the new contact it is.
+      expect(h.google.nameWithEmail('dana@example.com'), isNotNull);
+    });
+
+    test('a merge that failed once is done by the next run', () async {
+      final a = await spareAnn({'jobTitle': 'Buyer'});
+      failOnce(a.synced);
+      await h.sync.answerMatches(ask(await only()));
+      await h.sync.syncNow();
+      final status = await h.later();
+      expect(h.graph.contact(a.spare), isNull);
+      expect(h.graph.contact(a.synced)!['jobTitle'], 'Buyer');
+      expect(status.copies.last!.failed, 0);
+    });
+
+    test('one never taken stops being tried by itself, is counted once, and '
+        'is left to the merge of all', () async {
+      final a = await spareAnn({
+        'jobTitle': 'Buyer',
+        'emailAddresses': [
+          {'address': 'ann@example.com', 'name': 'x'},
+        ],
+      }, given: 'Nan', surname: 'Miller');
+      h.answer = (r) =>
+          r.method == 'PATCH' && r.url.path.endsWith('/me/contacts/${a.synced}')
+          ? http.Response('{"error":{"code":"ErrorInvalidRequest"}}', 400)
+          : null;
+      await h.sync.answerMatches(ask(await only()));
+      await h.sync.syncNow();
+      late ContactSyncStatus status;
+      for (var i = 0; i < 6; i++) {
+        status = await h.later();
+      }
+      expect(status.copies.last!.failed, 1);
+      expect(status.copies.people, 1);
+      h.requests.clear();
+      await h.later();
+      expect(h.requests.where((r) => r.method == 'PATCH' &&
+          r.url.path.endsWith('/me/contacts/${a.synced}')), isEmpty);
+      h.answer = null;
+      await h.sync.mergeCopies();
       await h.sync.syncNow();
       expect(h.graph.contact(a.spare), isNull);
       expect(h.graph.contact(a.synced)!['jobTitle'], 'Buyer');
+    });
+
+    test('only the spare approved is merged: another copy Ron has not asked '
+        'to merge stays', () async {
+      final a = await spareAnn({'jobTitle': 'Buyer'});
+      final look = await only();
+      // An ordinary copy of Ann, held.
+      final copy = h.graph.seed(
+        outlook('Ann', 'Cole', email: 'ann@example.com', company: 'Acme'),
+      );
+      await h.later();
+      final again = (await h.status()).needsALook.singleWhere(
+        (l) => l.id == look.id,
+      );
+      await h.sync.answerMatches(ask(again, a.google));
+      await h.sync.syncNow();
+      expect(h.graph.contact(a.spare), isNull);
+      final status = await h.later();
+      expect(h.graph.contact(copy), isNotNull);
+      expect(h.graph.contact(a.synced)!['jobTitle'], 'Buyer');
+      expect(status.needsALook, isEmpty);
+      // It is still there to merge, when Ron asks.
+      expect(status.copies.people, 1);
+      await h.sync.mergeCopies();
+      await h.sync.syncNow();
+      expect(h.graph.contact(copy), isNull);
+    });
+
+    test('a copy Ron left stays when a spare of that person is approved',
+        () async {
+      h.google.seed(person('Ann', 'Cole', email: 'ann@example.com'));
+      final first = h.graph.seed({
+        ...outlook('Ann', 'Cole', email: 'ann@example.com'),
+        'jobTitle': 'Buyer',
+      });
+      final second = h.graph.seed({
+        ...outlook('Ann', 'Cole', email: 'ann@example.com'),
+        'jobTitle': 'Clerk',
+      });
+      await h.firstSync();
+      await h.sync.mergeCopies();
+      await h.sync.syncNow();
+      final listed = (await h.status()).copies.differing.single;
+      final left = listed.key == first ? second : first;
+      await h.sync.answerCopies(
+        listed.key,
+        null,
+        listed.version,
+      );
+      await h.sync.syncNow();
+      final spare = h.graph.seed({
+        ...outlook('Ann', 'Cole'),
+        'mobilePhone': '+1 202 555 0100',
+      });
+      await h.later();
+      final look = await only();
+      await h.sync.answerMatches(ask(look));
+      await h.sync.syncNow();
+      final status = await h.later();
+      expect(h.graph.contact(spare), isNull);
+      expect(h.graph.contact(listed.key)!['mobilePhone'], '+1 202 555 0100');
+      expect(h.graph.contact(left), isNotNull);
+      expect(status.copies.differing, isEmpty);
+    });
+
+    test('a spare Ron leaves once it differs is never merged by itself',
+        () async {
+      final a = await spareAnn({'companyName': 'Bolt'});
+      await h.sync.answerMatches(ask(await only()));
+      await h.sync.syncNow();
+      final listed = (await h.status()).copies.differing.single;
+      await h.sync.answerCopies(
+        a.synced,
+        null,
+        listed.version,
+      );
+      await h.sync.syncNow();
+      h.graph.editFromOutlook(a.spare, {'companyName': 'Acme'});
+      await h.later();
+      final status = await h.later();
+      expect(h.graph.contact(a.spare), isNotNull);
+      expect(status.needsALook, isEmpty);
+    });
+
+    test('two that would both pair with one Gmail contact: one is paired, '
+        'the other asked about as the spare it then is', () async {
+      final g = h.google.seed(person('Ann', 'Cole'));
+      final o1 = h.graph.seed(outlook('Ann', 'Cole'));
+      await h.firstSync();
+      final o2 = h.graph.seed({
+        ...outlook('Ann', 'Cole'),
+        'jobTitle': 'Buyer',
+      });
+      await h.later();
+      final looks = (await h.status()).needsALook;
+      expect(looks, hasLength(2));
+      await h.sync.answerMatches({for (final l in looks) ...ask(l)});
+      await h.sync.syncNow();
+      final status = await h.later();
+      expect(h.graph.contact(o1), isNotNull);
+      expect(h.graph.contact(o2), isNotNull);
+      final left = status.needsALook.single;
+      expect(left.matches[g]!.spare, isTrue);
+    });
+
+    test("the match's pair held: Same person is not offered, and answered "
+        'before, waits', () async {
+      final a = await spareAnn({'jobTitle': 'Buyer'});
+      final shown = ask(await only());
+      h.answer = (r) =>
+          r.method == 'PATCH' && r.url.path.endsWith('/me/contacts/${a.synced}')
+          ? http.Response('{"error":{"code":"ErrorInvalidRequest"}}', 400)
+          : null;
+      h.google.editFromGmail(a.google, {
+        'nicknames': [
+          {'value': 'Annie'},
+        ],
+      });
+      await h.later();
+      final look = (await h.status()).needsALook.singleWhere(
+        (l) => l.kind == ContactReviewKind.newContact,
+      );
+      expect(look.matches, isEmpty);
+      expect(look.choices, isNot(contains(ContactSyncChoice.samePerson)));
+      await expectLater(
+        h.sync.answerMatches(shown),
+        throwsA(isA<ContactSyncRefused>()),
+      );
+      expect(
+        (await h.links()).where((l) => l.graphId == a.synced).single.googleName,
+        a.google,
+      );
+    });
+
+    test('a display name that says more than the name is kept', () async {
+      final a = await spareAnn({'displayName': 'Ann Cole Harborside'});
+      await h.sync.answerMatches(ask(await only()));
+      await h.sync.syncNow();
+      expect(h.graph.contact(a.spare), isNull);
+      expect(h.graph.contact(a.synced)!['nickName'], 'Ann Cole Harborside');
     });
 
     test('stopped before the copy is merged, a later run merges it',

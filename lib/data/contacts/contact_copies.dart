@@ -283,10 +283,35 @@ OutlookCopy _named(OutlookCopy c, OutlookCopy kept) {
         : '';
   }
 
-  final name = nameOf(c);
-  final mine = ' ${words(nameOf(kept)).join(' ')} ';
+  // What the synced copy is called, in any of the places it says so.
+  final mine = [
+    nameOf(kept),
+    for (final p in ['displayName', 'nickName', 'companyName']) kept.json[p],
+  ].map((s) => ' ${words(s).join(' ')} ').toList();
+  bool said(String name) {
+    final all = words(name);
+    return all.isEmpty || mine.any((m) => m.contains(' ${all.join(' ')} '));
+  }
+
+  // The name by its parts, or the one it is shown under where that says
+  // more ("Ann Cole Harborside"): never the same words in another order.
+  final parts = nameOf(c);
+  final shown = c.json['displayName'];
+  final known = {
+    for (final m in mine) ...words(m),
+    ...words(parts),
+    ...words(c.json['companyName']),
+    ...words(c.json['nickName']),
+    ...words(c.json['title']),
+    ...words(c.json['generation']),
+  };
+  final more =
+      shown is String &&
+      words(shown).any((w) => !known.contains(w)) &&
+      !said(shown);
+  final name = more ? shown.trim() : parts;
   final theirs = words(name);
-  if (theirs.isEmpty || mine.contains(' ${theirs.join(' ')} ')) return c;
+  if (said(name)) return c;
   // A name that is only the contact's own email address says nothing more.
   final emails = c.json['emailAddresses'];
   if (emails is List &&

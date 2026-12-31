@@ -251,6 +251,7 @@ class ContactAnswer {
     this.fields = const {},
     this.value,
     this.merge,
+    this.spare,
     this.side,
     this.held,
   });
@@ -266,6 +267,11 @@ class ContactAnswer {
 
   /// For [ContactAnswerKind.merge].
   final ContactMerge? merge;
+
+  /// For [ContactAnswerKind.samePerson]: Ron was shown the Outlook contact
+  /// as a spare copy of a synced one, to be deleted once merged. Without
+  /// it, none is ever taken as one.
+  final ContactSpare? spare;
   final ContactSide? side;
 
   /// For a brake's answer (Delete them, Don't delete them, Apply them,
@@ -275,6 +281,97 @@ class ContactAnswer {
   /// under that brake stays held, its own question standing. Null acts
   /// on every row the brake holds.
   final List<ContactBrakeItem>? held;
+}
+
+/// Ron's word that an Outlook contact is a spare copy of a synced person's,
+/// to be merged into theirs: which one, and what the contacts were called
+/// as he was shown them. One given another name since may be someone else,
+/// and is never merged on this word.
+@immutable
+class ContactSpare {
+  const ContactSpare({
+    required this.synced,
+    this.spareName,
+    this.syncedName,
+    this.googleName,
+    this.left = false,
+    this.tries = 0,
+  });
+
+  factory ContactSpare.of({
+    required String synced,
+    required SyncedContact spare,
+    required SyncedContact syncedDetails,
+    required SyncedContact google,
+  }) => ContactSpare(
+    synced: synced,
+    spareName: nameOf(spare),
+    syncedName: nameOf(syncedDetails),
+    googleName: nameOf(google),
+  );
+
+  static ContactSpare? fromJson(Object? json) {
+    if (json is! Map || json['synced'] is! String) return null;
+    String? text(String key) => json[key] is String ? json[key]! as String : null;
+    return ContactSpare(
+      synced: json['synced']! as String,
+      spareName: text('spareName'),
+      syncedName: text('syncedName'),
+      googleName: text('googleName'),
+      left: json['left'] == true,
+      tries: json['tries'] is int ? json['tries']! as int : 0,
+    );
+  }
+
+  /// The synced Outlook contact it is a copy of, by id.
+  final String synced;
+
+  /// The names, as [nameOf] gives them.
+  final String? spareName;
+  final String? syncedName;
+  final String? googleName;
+
+  /// Ron chose to leave it once its details were found to differ: no run
+  /// merges it by itself again.
+  final bool left;
+
+  /// The runs in a row that could not merge it.
+  final int tries;
+
+  /// Whether the two Outlook contacts are still those named.
+  bool fits(SyncedContact spare, SyncedContact syncedDetails) =>
+      nameOf(spare) == spareName && nameOf(syncedDetails) == syncedName;
+
+  ContactSpare copyWith({bool? left, int? tries}) => ContactSpare(
+    synced: synced,
+    spareName: spareName,
+    syncedName: syncedName,
+    googleName: googleName,
+    left: left ?? this.left,
+    tries: tries ?? this.tries,
+  );
+
+  Map<String, Object?> toJson() => {
+    'synced': synced,
+    'spareName': ?spareName,
+    'syncedName': ?syncedName,
+    'googleName': ?googleName,
+    if (left) 'left': true,
+    if (tries > 0) 'tries': tries,
+  };
+
+  /// The name copies of one person share: the full name
+  /// ([ContactNormaliser.fullNameKey]) and the suffix, so John Roe Sr.
+  /// and John Roe Jr. on one family address are two people; not the
+  /// prefix, by which copies of one person often differ ("Dr."). Null
+  /// for a contact with no name to copy.
+  static String? nameOf(SyncedContact details) {
+    final name = details.copyableName;
+    final full = ContactNormaliser.fullNameKey(name);
+    if (full == null) return null;
+    final suffix = ContactNormaliser.textKey(name?.suffix);
+    return suffix == null ? full : '$full|$suffix';
+  }
 }
 
 /// What became of a queued answer in this run.
@@ -366,7 +463,7 @@ class ContactSyncInput {
 
   /// Outlook contacts Ron said are spare copies ([ContactSyncPlan.spares])
   /// that an earlier run left to merge.
-  final Map<String, String> spares;
+  final Map<String, ContactSpare> spares;
 
   /// The counts kept for the empty-answers brake.
   final int? expectedGoogle;
@@ -1536,12 +1633,11 @@ class ContactSyncPlan {
   final List<ContactDuplicateGroup> duplicates;
 
   /// Outlook contacts that are spare copies of a synced person because Ron
-  /// said so (Same person, for a Gmail contact already paired), each with
-  /// the synced Outlook contact it is a copy of, both by id: held as
+  /// said so (Same person, for a Gmail contact already paired), by id: held as
   /// duplicates, in that person's group, whatever they have in common, and
   /// merged into it by the run ([ContactHeldReason.duplicate]). Only those
-  /// whose synced contact is still paired.
-  final Map<String, String> spares;
+  /// whose synced contact still has its pair, synced or held.
+  final Map<String, ContactSpare> spares;
 
   /// Every row a brake holds once the plan is carried out, one
   /// [ContactBrake] per kind, each item's details as this run sees them:
@@ -3005,46 +3101,53 @@ class _Planner {
         if (unread(named) case final ContactAnswerOutcome o) return o;
         final rg = googleRow[g];
         final rh = graphRow[h];
-        bool pairedElsewhere(_Row? r) =>
+        // In a pair with another: synced, or held (a write refused, the
+        // change brake, moved out of Contacts), which is its pair still.
+        bool inPair(_Row? r) =>
             r != null &&
-            r.state == ContactLinkState.paired &&
+            r.googleName != null &&
+            r.graphId != null &&
             (r.googleName != g || r.graphId != h);
-        // Paired by another answer this run: this one is for the next,
-        // which finds the other pair made.
-        if (rh?.done == true) return waiting;
-        if (pairedElsewhere(rh)) {
+        if (inPair(rh)) {
           // A Gmail contact more for a Hadco one already paired: Gmail's
-          // copies are Ron's to merge, and it is held as one.
-          if (rg?.done == true || pairedElsewhere(rg)) return dropped;
+          // copies are Ron's to merge there. Held as one where the names
+          // say so too, else left out, as nothing would hold it as a copy
+          // at the next run.
+          if (inPair(rg) || rg?.done == true || answer.spare != null) {
+            return dropped;
+          }
+          final name = _personKey(_detailsOf(ContactSide.google, g));
+          final partner = rh!.googleName!;
           _hold(
             ContactSide.google,
             g,
-            ContactHeldReason.duplicate,
+            name != null &&
+                    name == _personKey(_detailsOf(ContactSide.google, partner))
+                ? ContactHeldReason.duplicate
+                : ContactHeldReason.leftOut,
             linkId: rg?.id,
           );
           rg?.done = true;
           _answered([(ContactSide.google, g)]);
           return applied;
         }
-        if (pairedElsewhere(rg)) {
+        final spare = answer.spare;
+        if (inPair(rg)) {
           // A Hadco contact more for a Gmail one already paired: a spare
-          // copy of that pair's, which this run merges into it.
+          // copy of that pair's, which this run merges into it and
+          // deletes. Only where Ron was shown it as that: paired since he
+          // answered, or with another, he is asked again.
           final synced = rg!.graphId!;
-          if (_isGone(ContactSide.graph, synced) ||
+          if (spare == null || spare.synced != synced || rh?.done == true) {
+            return dropped;
+          }
+          if (rg.state != ContactLinkState.paired ||
+              _isGone(ContactSide.graph, synced) ||
               _movedOut(ContactSide.graph, synced)) {
             return waiting;
           }
-          // Either given another name since the item was shown may be
-          // someone else now, and the copy is to be deleted: asked again.
-          bool renamed(ContactSide side, String id, SyncedContact? was) {
-            final name = was == null ? null : _personKey(was);
-            return name != null && name != _personKey(_detailsOf(side, id));
-          }
-
-          if (renamed(ContactSide.graph, h, rh?.input.graphDetails) ||
-              renamed(ContactSide.google, g, rg.input.googleDetails)) {
-            return dropped;
-          }
+          // So he is where one has another name since he was shown them.
+          if (!_stillNamed(h, spare, g)) return dropped;
           _hold(
             ContactSide.graph,
             h,
@@ -3052,11 +3155,13 @@ class _Planner {
             linkId: rh?.id,
           );
           rh?.done = true;
-          spares[h] = synced;
+          spares[h] = spare;
           _answered([(ContactSide.graph, h)]);
           return applied;
         }
-        if (rg?.done == true) return waiting;
+        // The pair it was a spare of has ended: not what he was shown.
+        if (spare != null) return dropped;
+        if (rg?.done == true || rh?.done == true) return dropped;
         final keep = rg ?? rh;
         final other = rg != null && rh != null && rg != rh ? rh : null;
         _pairNew(
@@ -3627,9 +3732,12 @@ class _Planner {
           if (!_heldAlive(row)) {
             _add(ContactLinkPlan(linkId: row.id, removeRow: true));
           } else if (row.reason == ContactHeldReason.waiting &&
+              row.input.partnerId == null &&
               _changed(row)) {
             // Changed while it waits for Ron: kept as it now is, so that
-            // its item is judged by what it holds ([ContactMatch]).
+            // its item is judged by what it holds ([ContactMatch]). Not one
+            // whose Gmail side was merged away ([_heldAsMerged]): its row
+            // keeps that side, for Restore.
             final side = g != null ? ContactSide.google : ContactSide.graph;
             _hold(
               side,
@@ -4041,18 +4149,8 @@ class _Planner {
       for (final member in group.members) member: group,
   };
 
-  /// The name copies of one person share: the full name
-  /// ([ContactNormaliser.fullNameKey]) and the suffix, so John Roe Sr.
-  /// and John Roe Jr. on one family address are two people; not the
-  /// prefix, by which copies of one person often differ ("Dr."). Null
-  /// for a contact with no name to copy.
-  static String? _personKey(SyncedContact details) {
-    final name = details.copyableName;
-    final full = ContactNormaliser.fullNameKey(name);
-    if (full == null) return null;
-    final suffix = ContactNormaliser.textKey(name?.suffix);
-    return suffix == null ? full : '$full|$suffix';
-  }
+  static String? _personKey(SyncedContact details) =>
+      ContactSpare.nameOf(details);
 
   /// Whether [a] and [b], both on [side], are copies of one person.
   bool _copiesWith(ContactSide side, String a, String b) {
@@ -4139,24 +4237,54 @@ class _Planner {
       });
 
   /// The spare copies Ron named ([ContactSyncPlan.spares]).
-  final spares = <String, String>{};
+  final spares = <String, ContactSpare>{};
+
+  /// Whether the Outlook contact [id], the synced one [spare] says it is a
+  /// copy of, and that one's Gmail contact [google] are all called what
+  /// they were as Ron was shown them.
+  bool _stillNamed(String id, ContactSpare spare, String google) =>
+      spare.fits(
+        _detailsOf(ContactSide.graph, id),
+        _detailsOf(ContactSide.graph, spare.synced),
+      ) &&
+      _personKey(_detailsOf(ContactSide.google, google)) == spare.googleName;
 
   /// The spare copies Ron named at an earlier run, not merged yet: held as
-  /// they are while the contact each is a copy of is paired. Once it is
-  /// not, a spare is a copy as any other, by the usual rules.
+  /// they are while the contact each is a copy of has its pair, synced or
+  /// held. Once it has none, a spare is a copy as any other, by the usual
+  /// rules; one no longer called what it was is a new contact again.
   void _placeSpares() {
-    for (final MapEntry(key: id, value: synced) in input.spares.entries) {
+    for (final MapEntry(key: id, value: spare) in input.spares.entries) {
       final row = graphRow[id];
-      final to = graphRow[synced];
+      final to = graphRow[spare.synced];
       if (row == null ||
           row.done ||
           row.state != ContactLinkState.held ||
           row.reason != ContactHeldReason.duplicate ||
           !_alive(ContactSide.graph, id) ||
           to == null ||
-          to.state != ContactLinkState.paired ||
-          !_alive(ContactSide.graph, synced) ||
+          to.googleName == null ||
+          !_alive(ContactSide.graph, spare.synced) ||
           !_alive(ContactSide.google, to.googleName!)) {
+        continue;
+      }
+      if (!_stillNamed(id, spare, to.googleName!)) {
+        // As an answer dropped ([_placeAgain]): now where it was read, else
+        // as a candidate, which the next run reads.
+        if (_wasRead(ContactSide.graph, id)) {
+          row
+            ..reason = ContactHeldReason.waiting
+            ..reopened = true;
+          _setStatus(ContactSide.graph, id, _Status.fresh);
+        } else {
+          _hold(
+            ContactSide.graph,
+            id,
+            ContactHeldReason.candidate,
+            linkId: row.id,
+          );
+          row.done = true;
+        }
         continue;
       }
       if (row.reopened) {
@@ -4169,7 +4297,7 @@ class _Planner {
       }
       row.done = true;
       _setStatus(ContactSide.graph, id, _Status.held);
-      spares[id] = synced;
+      spares[id] = spare;
     }
   }
 
@@ -4473,7 +4601,8 @@ class _Planner {
     // Those Ron named are the group of the person he named, not of whoever
     // they would be found with.
     final named = <String, List<String>>{};
-    for (final MapEntry(key: id, value: synced) in spares.entries) {
+    for (final MapEntry(key: id, value: ContactSpare(:synced))
+        in spares.entries) {
       if (pairOf.containsKey((graph, synced)) && copies.remove((graph, id))) {
         named.putIfAbsent(synced, () => []).add(id);
       }

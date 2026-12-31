@@ -596,11 +596,16 @@ class ContactSync implements ContactSyncService {
       if (there == null) continue;
       found[id] = ContactSyncMatch(
         spare: spare,
+        title: subject.title,
+        candidateTitle: there.title,
         match: ContactMatch.of(subject, there, norm),
       );
     }
     return found;
   }
+
+  static SyncedContact _baseOf(String? base) =>
+      SyncedContact.fromJson(_Run._decode(base));
 
   @override
   Future<Set<int>> answerMatches(Map<int, ContactMatchAsk> looks) async {
@@ -617,18 +622,28 @@ class ContactSync implements ContactSyncService {
         // Only one shown, as it was shown, with no answer yet.
         final ask = looks[r.reviewId];
         if (ask == null || r.isAnswered) continue;
-        final look = _Look.of(
-          r,
-          matches: _matchesOf(r, google, graph, norm),
-        );
+        final matches = _matchesOf(r, google, graph, norm);
+        final look = _Look.of(r, matches: matches);
         if (look == null ||
             look.matchVersion(ask.candidateId) != ask.version) {
           continue;
         }
+        // Approved as a spare copy: of which contact, and by what names.
+        final pairOf = google[ask.candidateId];
+        final spare = matches[ask.candidateId]!.spare && pairOf != null
+            ? ContactSpare.of(
+                synced: pairOf.graphId!,
+                spare: _baseOf(graph[r.graphId]?.graphBase),
+                syncedDetails: _baseOf(pairOf.graphBase),
+                google: _baseOf(pairOf.googleBase),
+              )
+            : null;
         await _queueReview(
           r,
           ContactSyncChoice.samePerson,
           candidateId: ask.candidateId,
+          matches: matches,
+          spare: spare,
         );
         taken.add(r.reviewId!);
       }
@@ -999,9 +1014,11 @@ class ContactSync implements ContactSyncService {
     ContactReview review,
     ContactSyncChoice choice, {
     String? candidateId,
+    Map<String, ContactSyncMatch> matches = const {},
+    ContactSpare? spare,
   }) async {
     final lookId = review.reviewId!;
-    final look = _Look.of(review);
+    final look = _Look.of(review, matches: matches);
     if (look == null || !look.choices.contains(choice)) {
       throw ArgumentError.value(choice, 'choice', 'not offered here');
     }
@@ -1013,12 +1030,14 @@ class ContactSync implements ContactSyncService {
       String? graphId,
       Object? fields,
       Object? value,
+      Object? spare,
     }) => {
       'kind': kind.name,
       'googleName': ?googleName,
       'graphId': ?graphId,
       'fields': ?fields,
       'value': ?value,
+      'spare': ?spare,
     };
 
     final Map<String, Object?>? queued;
@@ -1038,6 +1057,7 @@ class ContactSync implements ContactSyncService {
           ContactAnswerKind.samePerson,
           googleName: subjectGoogle ? g : candidate,
           graphId: subjectGoogle ? candidate : h,
+          spare: spare?.toJson(),
         );
       case ContactSyncChoice.copyAnyway:
         // Only the subject: a candidate copied too would be a second copy
@@ -2313,6 +2333,7 @@ class _Run {
       },
       value: value is Map ? value.cast<String, Object?>() : null,
       merge: merge,
+      spare: ContactSpare.fromJson(json['spare']),
     );
   }
 
@@ -3938,7 +3959,8 @@ class _Run {
   /// nothing to add, the others deleted; details to add, written to the
   /// synced copy and checked there first; details that differ, listed
   /// for Ron, and done his way once he has answered on those very
-  /// differences. A failed write deletes nothing. The others go with an
+  /// differences. A person here only for a spare copy Ron named has only
+  /// that one merged: any other copy is his to ask about. A failed write deletes nothing. The others go with an
   /// ordinary delete, twenty to a batch, never through Recently deleted,
   /// and their held rows with them, as the pair's Microsoft count goes
   /// down (were the rows left for the next run to find gone, it would
@@ -3957,16 +3979,9 @@ class _Run {
       for (final d in stored.differing)
         if (d['answer'] is String) d['key']! as String,
     };
-    // The people with a spare copy Ron named, by their synced copy: those
-    // named this run, and those an earlier run did not reach. One already
-    // listed as differing, or left, waits for Ron.
-    final spare = {
-      for (final MapEntry(key: id, value: synced) in plan.spares.entries)
-        if (!held.copies.spares.containsKey(id) ||
-            (stored.listed(synced) == null &&
-                !stored.left.containsKey(synced)))
-          synced,
-    };
+    // The spare copies Ron named, by the synced copy each is of: this run's
+    // and those an earlier run did not reach.
+    final spare = stored.sparesDue(plan.spares);
     if (asked == null && answered.isEmpty && spare.isEmpty) return;
     final watch = Stopwatch()..start();
     final rows = await store.links(pairId);
@@ -3979,11 +3994,18 @@ class _Run {
         if (paired.containsKey(g.graphSynced) &&
             (asked != null ||
                 answered.contains(g.graphSynced) ||
-                spare.contains(g.graphSynced)))
+                spare.containsKey(g.graphSynced)))
           g,
     ];
     final pass = _CopiesCounts();
-    final step = _CopiesStep(this, stored, pass, rows);
+    final step = _CopiesStep(
+      this,
+      stored,
+      pass,
+      rows,
+      spares: spare,
+      merges: (key) => asked != null || answered.contains(key),
+    );
     var complete = false;
     (Object, StackTrace)? stopped;
     try {
@@ -4755,7 +4777,9 @@ class _Copies {
     final spares = json['spares'];
     if (spares is Map) {
       for (final MapEntry(:key, :value) in spares.entries) {
-        if (value is String) copies.spares['$key'] = value;
+        if (ContactSpare.fromJson(value) case final spare?) {
+          copies.spares['$key'] = spare;
+        }
       }
     }
     return copies;
@@ -4832,9 +4856,25 @@ class _Copies {
   /// asked again.
   final Map<String, Object> left = {};
 
-  /// The Hadco contacts Ron said are spare copies, each with the synced one
-  /// it is a copy of ([ContactSyncPlan.spares]), until they are merged.
-  final Map<String, String> spares = {};
+  /// The Hadco contacts Ron said are spare copies, by id
+  /// ([ContactSyncPlan.spares]), until they are merged.
+  final Map<String, ContactSpare> spares = {};
+
+  /// Those of [spares] a run merges by itself, by their synced contact: not
+  /// one listed as differing, or left, which waits for Ron, nor one the
+  /// last [quietAfter] runs could not merge, which the merge of all copies
+  /// still tries, and counts.
+  Map<String, Set<String>> sparesDue(Map<String, ContactSpare> spares) {
+    final due = <String, Set<String>>{};
+    for (final MapEntry(key: id, value: s) in spares.entries) {
+      if (s.left || s.tries >= quietAfter) continue;
+      if (listed(s.synced) case final l? when copyKeys(l).contains(id)) {
+        continue;
+      }
+      due.putIfAbsent(s.synced, () => {}).add(id);
+    }
+    return due;
+  }
 
   /// Whether a leave ([leftAs]) was taken under the rules of now: one
   /// 3.22.0 or 3.22.1 kept was not.
@@ -4949,7 +4989,10 @@ class _Copies {
       final ours = mergeable(norm, synced, base[synced], {
         for (final id in g.graphCopies)
           if (!paired.contains(id)) id: ?base[id],
-      }, sure: spares.keys);
+      }, sure: [
+        for (final MapEntry(key: id, value: s) in spares.entries)
+          if (s.synced == synced) id,
+      ]);
       if (ours.length < g.graphCopies.length) notSynced++;
       // Never counted: one left (a pass asked for others finds whether
       // its differences are still those he left), one listed under the
@@ -5060,7 +5103,11 @@ class _Copies {
     'lastAt': ?_ms(lastAt),
     if (differing.isNotEmpty) 'differing': differing,
     if (left.isNotEmpty) 'left': left,
-    if (spares.isNotEmpty) 'spares': spares,
+    if (spares.isNotEmpty)
+      'spares': {
+        for (final MapEntry(:key, :value) in spares.entries)
+          key: value.toJson(),
+      },
   };
 
   ContactSyncCopies shown() => ContactSyncCopies(
@@ -5194,8 +5241,14 @@ class _PassOver implements Exception {
 /// One run's merge of the Microsoft side's copies ([_Run._copies]): what
 /// it reads, does and lists, kept on the pair as it goes ([save]).
 class _CopiesStep {
-  _CopiesStep(this.run, this.seen, this.pass, List<ContactLink> rows)
-    : _rowOf = {
+  _CopiesStep(
+    this.run,
+    this.seen,
+    this.pass,
+    List<ContactLink> rows, {
+    required this.spares,
+    required this.merges,
+  }) : _rowOf = {
         for (final l in rows)
           if (l.reason == ContactHeldReason.duplicate &&
               l.googleName == null &&
@@ -5232,8 +5285,46 @@ class _CopiesStep {
   /// it.
   final _expected = <String, String?>{};
 
-  /// The copies that are copies because Ron said so.
-  late final Set<String> _sure = run.plan.spares.keys.toSet();
+  /// The spare copies Ron named, due now, by their synced copy
+  /// ([_Copies.sparesDue]).
+  final Map<String, Set<String>> spares;
+
+  /// Whether the merge of all a person's copies is asked for, or Ron
+  /// answered them; if not, only their [spares] are merged.
+  final bool Function(String key) merges;
+
+  /// The people of whom only [spares] are being merged.
+  final _onlySpares = <String>{};
+
+  /// Not yet kept on the pair, as [_counts]: the spare copies left by Ron,
+  /// and those this pass could not merge.
+  final _sparesLeft = <String>{};
+  final _sparesTried = <String>{};
+
+  /// The spare copies of [key] could not be merged: tried again at the next
+  /// runs by themselves, and said only once that ends.
+  void _sparesWait(String key) {
+    final due = spares[key] ?? const <String>{};
+    _sparesTried.addAll(due);
+    if (due.any(
+      (id) =>
+          (run.plan.spares[id]?.tries ?? 0) + 1 >= _Copies.quietAfter,
+    )) {
+      _count(failed: 1);
+    }
+    _personDone();
+  }
+
+  /// [key]'s copies not merged this pass: changed meanwhile, or not read.
+  void _notNow(String key) =>
+      _onlySpares.contains(key) ? _sparesWait(key) : _passedOver();
+
+  /// [key]'s copies refused.
+  void _notDone(String key) {
+    if (_onlySpares.contains(key)) return _sparesWait(key);
+    _count(failed: 1);
+    _personDone();
+  }
 
   /// Every copy taken by a person this pass: none is taken twice.
   final _taken = <String>{};
@@ -5364,19 +5455,67 @@ class _CopiesStep {
       run._checkStop();
       final key = g.graphSynced!;
       final synced = read[key];
+      final due = spares[key] ?? const <String>{};
+      // Only the spare copies Ron named, where he asked for no more; and
+      // where he left the person's others.
+      if (due.isNotEmpty &&
+          (!merges(key) ||
+              (seen.left.containsKey(key) &&
+                  seen.listed(key)?['answer'] == null))) {
+        _onlySpares.add(key);
+      }
       if (synced == null || !g.graphCopies.any(read.containsKey)) {
         // Not in Contacts as read: passed over this time.
-        _passedOver();
+        _notNow(key);
         continue;
       }
       // The merge's copies only ([_Copies.mergeable]): none another pair
       // names, none taken by another person this pass, of the same name,
       // joined by an email or a mobile. Any other is left as it is.
-      final copies = _Copies.mergeable(run.norm, key, syncedFromGraph(synced), {
+      // With them those Ron named, while they are still called what they
+      // were as he was shown them.
+      final details = syncedFromGraph(synced);
+      final others = {
         for (final id in g.graphCopies)
           if (!paired.containsKey(id) && !_taken.contains(id))
             if (read[id] case final c?) id: syncedFromGraph(c),
-      }, sure: _sure);
+      };
+      final sure = {
+        for (final MapEntry(key: id, value: s) in run.plan.spares.entries)
+          if (s.synced == key)
+            if (others[id] case final c? when s.fits(c, details)) id,
+      };
+      final copies = _Copies.mergeable(
+        run.norm,
+        key,
+        details,
+        others,
+        sure: sure,
+      );
+      if (_onlySpares.contains(key)) {
+        final named = due.where(sure.contains).toList();
+        if (named.isEmpty || [key, ...named].any(unknown.contains)) {
+          _sparesWait(key);
+          continue;
+        }
+        try {
+          await _person(
+            g,
+            named,
+            read,
+            photo,
+            paired[key]!,
+            sure: sure,
+            every: [...copies],
+          );
+        } on _PassOver {
+          _sparesWait(key);
+        } on Exception catch (e) {
+          if (e is! _CopyNotHeld && !_Run._failsAlone(e)) rethrow;
+          _sparesWait(key);
+        }
+        continue;
+      }
       if (copies.isEmpty) {
         // No copy is the merge's any more (one now shares only the name, is
         // paired, or another person took it): a person listed goes from the
@@ -5385,7 +5524,8 @@ class _CopiesStep {
         // should the copies be joined again, they stay as he left them.
         final listing = seen.listed(key);
         if (listing?['answer'] == ContactSyncCopiesPerson.leave) {
-          _leaveAsListed(key, listing!);
+          _sparesLeft.addAll(_Copies.copyKeys(listing!));
+          _leaveAsListed(key, listing);
         } else {
           _unlisted.add(key);
           _listed.remove(key);
@@ -5409,9 +5549,15 @@ class _CopiesStep {
         final now = cp.mergeCopies(
           cp.OutlookCopy(id: key, json: synced),
           [for (final id in copies) cp.OutlookCopy(id: id, json: read[id]!)],
-          sure: _sure,
+          sure: sure,
           norm: run.norm,
         ).fingerprint;
+        if (leaving) {
+          // The spare copies he was shown there are left with them.
+          _sparesLeft.addAll(
+            _Copies.copyKeys(seen.listed(key)!).where(sure.contains),
+          );
+        }
         if (leaving || leftAs == null || !_Copies.currentLeave(leftAs)) {
           _leave(key, now);
           _personDone();
@@ -5430,7 +5576,7 @@ class _CopiesStep {
         continue;
       }
       try {
-        await _person(g, [...copies], read, photo, paired[key]!);
+        await _person(g, [...copies], read, photo, paired[key]!, sure: sure);
       } on _PassOver {
         _passedOver();
       } on Exception catch (e) {
@@ -5443,14 +5589,19 @@ class _CopiesStep {
   }
 
   /// One person: its copies read whole in [read], those with a photo
-  /// among [photo]; [pair] its synced copy's row.
+  /// among [photo]; [pair] its synced copy's row. [sure] are the copies Ron
+  /// named. With [every], all the person's copies, only [copies] of them
+  /// are merged, on his word: what he was asked or answered of the others
+  /// stands, unless these differ too, and all are then listed together.
   Future<void> _person(
     ContactDuplicateGroup g,
     List<String> copies,
     Map<String, Map<String, Object?>> read,
     Set<String> photo,
-    ContactLink pair,
-  ) async {
+    ContactLink pair, {
+    required Set<String> sure,
+    List<String>? every,
+  }) async {
     final key = g.graphSynced!;
     // Which copies have a photo, and no more: a photo is never compared
     // (3.22.1), and its bytes are read only for the copy the synced one
@@ -5461,15 +5612,16 @@ class _CopiesStep {
       json: read[key]!,
       photo: hasPhoto(key),
     );
-    final others = [
-      for (final id in copies)
+    List<cp.OutlookCopy> asRead(List<String> ids) => [
+      for (final id in ids)
         cp.OutlookCopy(id: id, json: read[id]!, photo: hasPhoto(id)),
     ];
-    final listed = seen.listed(key);
+    final others = asRead(copies);
+    final listed = every == null ? seen.listed(key) : null;
     final answer = listed?['answer'] is String
         ? listed!['answer']! as String
         : null;
-    var merge = cp.mergeCopies(kept, others, sure: _sure, norm: run.norm);
+    var merge = cp.mergeCopies(kept, others, sure: sure, norm: run.norm);
     // Ron's answer (Leave them is dealt with before) counts only on the
     // differences he saw. Given on a listing of 3.22.1's rules or since,
     // on those very differences (the fingerprint: a detail only Outlook
@@ -5493,13 +5645,19 @@ class _CopiesStep {
           others,
           keep: answer,
           keepsPhoto: !comparable && _Copies.showedPhoto(listed),
-          sure: _sure,
+          sure: sure,
           norm: run.norm,
         );
       }
     }
     if (merge.outcome == cp.CopiesOutcome.differs) {
-      _list(key, g.title ?? '', merge, others);
+      final all = every == null ? others : asRead(every);
+      final whole = every == null
+          ? merge
+          : cp.mergeCopies(kept, all, sure: sure, norm: run.norm);
+      whole.outcome == cp.CopiesOutcome.differs
+          ? _list(key, g.title ?? '', whole, all)
+          : _list(key, g.title ?? '', merge, others);
       _count(differing: 1);
       _personDone();
       return;
@@ -5522,10 +5680,12 @@ class _CopiesStep {
       _count(added: merge.adds.length);
       changedAny = true;
     }
-    _unlisted.add(key);
-    _listed.remove(key);
-    _unleft.add(key);
-    _left.remove(key);
+    if (every == null) {
+      _unlisted.add(key);
+      _listed.remove(key);
+      _unleft.add(key);
+      _left.remove(key);
+    }
     if (_queued.values.fold(0, (n, c) => n + c.length) + copies.length >
         GraphContactsApi.batchLimit) {
       await _flush();
@@ -5722,7 +5882,7 @@ class _CopiesStep {
     final people = <String, List<String>>{};
     for (final MapEntry(key: person, value: copies) in queued.entries) {
       if (now[person] != true || copies.any((id) => now[id] == false)) {
-        _passedOver();
+        _notNow(person);
         continue;
       }
       people[person] = [
@@ -5747,10 +5907,10 @@ class _CopiesStep {
       if (copies.every(gone.contains)) {
         _count(people: 1);
         run.copiesMerged.add(person);
+        _personDone();
       } else {
-        _count(failed: 1);
+        _notDone(person);
       }
-      _personDone();
     }
     _count(deleted: deleted?.deleted.length ?? 0);
     _gone += gone.length;
@@ -5841,6 +6001,10 @@ class _CopiesStep {
     final unleft = Set.of(_unleft);
     final gone = _gone;
     final rows = Set.of(_rowsGone);
+    final sparesLeft = Set.of(_sparesLeft);
+    final sparesTried = Set.of(_sparesTried);
+    _sparesLeft.clear();
+    _sparesTried.clear();
     _rowsGone.clear();
     _counts = _CopiesCounts();
     _listed.clear();
@@ -5876,6 +6040,12 @@ class _CopiesStep {
           c.left.remove(key);
         }
         c.left.addAll(left);
+        c.spares.updateAll(
+          (id, s) => s.copyWith(
+            left: s.left || sparesLeft.contains(id),
+            tries: s.tries + (sparesTried.contains(id) ? 1 : 0),
+          ),
+        );
         if (ended || short) {
           // An answer the pass found and leaves waiting (its person passed
           // over, failed or not reached, or the pass stopped short): one
@@ -6300,10 +6470,9 @@ abstract final class _Look {
         if (t is String) t,
     ];
     // Every one it may be already paired: a Hadco contact is then a spare
-    // copy, which the run merges; a Gmail one is Ron's to merge in Gmail.
-    final samePerson =
-        data['samePerson'] != false ||
-        _sideOf(data['subjectSide']) == ContactSide.graph;
+    // copy, which the run merges, wherever the two can be compared now; a
+    // Gmail one is Ron's to merge in Gmail.
+    final samePerson = data['samePerson'] != false || matches.isNotEmpty;
     final answer = _Run._decode(r.answer);
     return ContactSyncLook(
       id: id,
@@ -6315,10 +6484,17 @@ abstract final class _Look {
         ContactReviewKind.mergedInGoogle => ContactSide.google,
         _ => _sideOf(data['subjectSide']),
       },
-      title: data['title'] as String? ?? '',
+      // What they are called now, where they are compared: either may have
+      // another name since the item was made.
+      title:
+          matches.values.firstOrNull?.title ?? data['title'] as String? ?? '',
       candidates: [
         for (final (i, c) in ids.indexed)
-          ContactSyncCandidate(id: c, title: i < names.length ? names[i] : ''),
+          ContactSyncCandidate(
+            id: c,
+            title:
+                matches[c]?.candidateTitle ?? (i < names.length ? names[i] : ''),
+          ),
       ],
       fields: fields,
       googleValues: {

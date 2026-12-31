@@ -2432,6 +2432,22 @@ class _LooksScreenState extends ConsumerState<_LooksScreen> {
               onAnswer: (choice, {candidateId}) => _act(
                 context,
                 () async {
+                  // Of one compared with it, for the two as shown here.
+                  final version = choice == ContactSyncChoice.samePerson &&
+                          candidateId != null
+                      ? look.matchVersion(candidateId)
+                      : null;
+                  if (version != null) {
+                    final done = _versionOf(look);
+                    final taken = await _sync.answerMatches({
+                      look.id: ContactMatchAsk(
+                        version: version,
+                        candidateId: candidateId!,
+                      ),
+                    });
+                    if (taken.isNotEmpty) _given({look.id: done}, choice);
+                    return;
+                  }
                   final taken = await _sync.answerLook(
                     look.id,
                     choice,
@@ -3016,9 +3032,21 @@ class _MatchesScreen extends ConsumerStatefulWidget {
 class _MatchesScreenState extends ConsumerState<_MatchesScreen>
     with _WaitsForFront {
   /// Who each contact ticked is, by item.
-  late final Map<int, String> _chosen = {
-    for (final l in widget.looks) l.id: ?_likelyOf(l),
-  };
+  late final Map<int, String> _chosen = _plain();
+
+  /// The plain ones: one to a contact not paired yet, as only one can be
+  /// paired with it. Another is asked about again once that one is.
+  Map<int, String> _plain() {
+    final chosen = <int, String>{};
+    final pairing = <String>{};
+    for (final l in widget.looks) {
+      final id = _likelyOf(l);
+      if (id == null) continue;
+      if (!l.matches[id]!.spare && !pairing.add(id)) continue;
+      chosen[l.id] = id;
+    }
+    return chosen;
+  }
 
   /// Those ticked to begin with first, then the rest, in the order listed:
   /// a tick moves nothing.
@@ -3095,6 +3123,14 @@ class _MatchesScreenState extends ConsumerState<_MatchesScreen>
             'until you tap a button here.',
             top: 16,
           ),
+          if (widget.looks.any((l) => l.matches.values.any((m) => m.spare)))
+            _Para(
+              'An extra copy in ${widget.graphName} gives the contact already '
+              'synced what only it holds, then goes to '
+              "Outlook's Deleted Items. Where details differ, both stay, and "
+              'you choose under Duplicates to merge. A photo the synced '
+              'contact has stays as it is.',
+            ),
           _Para(
             key: const ValueKey('contact-sync-matches:count'),
             n == 0
@@ -3103,9 +3139,8 @@ class _MatchesScreenState extends ConsumerState<_MatchesScreen>
                     if (n > spares) '${n - spares} to pair',
                     if (spares > 0)
                       '${_count(spares, 'extra copy', 'extra copies')} in '
-                          "${widget.graphName} to make one with the contact "
-                          "already synced, and move to Outlook's Deleted "
-                          'Items',
+                          '${widget.graphName} to make one with the contact '
+                          'already synced',
                   ].join(', ')}.',
           ),
           _Buttons([
@@ -4806,7 +4841,8 @@ String _lookLine(ContactSyncLook l, String graphName) {
       final spare = l.matches.isNotEmpty && l.matches.values.every((m) => m.spare)
           ? ' Same person makes it one with the contact already synced: what '
               'only this one holds is added there, and this one goes to '
-              "Outlook's Deleted Items."
+              "Outlook's Deleted Items. Where details differ, both stay, and "
+              'you choose under Duplicates to merge.'
           : '';
       return 'New in ${side(here)}. $why$spare';
     case ContactReviewKind.differing when l.merge != null:

@@ -940,13 +940,22 @@ class ContactSyncLook {
 /// How a new contact compares with one it may be.
 @immutable
 class ContactSyncMatch {
-  const ContactSyncMatch({required this.spare, required this.match});
+  const ContactSyncMatch({
+    required this.spare,
+    required this.match,
+    this.title = '',
+    this.candidateTitle = '',
+  });
 
   /// The other is already paired: this one, in Hadco, is a spare copy of
   /// that pair's contact, compared with that one. Same person gives it what
   /// only this one holds, and deletes this one.
   final bool spare;
   final ContactMatch match;
+
+  /// What the two are called now: the new contact, and the one it may be.
+  final String title;
+  final String candidateTitle;
 }
 
 /// One match approved ([ContactSyncService.answerMatches]): who the contact

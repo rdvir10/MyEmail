@@ -3355,8 +3355,7 @@ void main() {
         expect(ticked(tester, 'contact-sync-match:4:c40'), isTrue);
         expect(
           find.text('2 ticked: 1 to pair, 1 extra copy in Hadco to make one '
-              "with the contact already synced, and move to Outlook's "
-              'Deleted Items.'),
+              'with the contact already synced.'),
           findsOneWidget,
         );
         expect(find.text('Only here: Job title Buyer'), findsWidgets);
@@ -3427,6 +3426,17 @@ void main() {
           find.textContaining("this one goes to Outlook's Deleted Items"),
           findsOneWidget,
         );
+      });
+
+      testWidgets('Same person on the item itself goes for the two as shown',
+          (tester) async {
+        final item = look(1, 'Ann Cole');
+        await open(tester, [item]);
+        await tap(tester, 'contact-sync-look:1:samePerson');
+        expect(sync.lookAnswers, isEmpty);
+        final asked = sync.matched.single[1]!;
+        expect(asked.candidateId, 'c10');
+        expect(asked.version, item.matchVersion('c10'));
       });
 
       testWidgets('those already answered are not on the list',
