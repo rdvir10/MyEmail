@@ -2237,9 +2237,6 @@ class _Row {
   /// Planned this run: later steps leave it alone.
   bool done = false;
 
-  /// The details an answer of Ron's about it, planned this run, settles.
-  Set<ContactField> answered = const {};
-
   /// A held row whose one contact goes through the new-contact rules
   /// again (a refused contact that changed, or Retry).
   bool reopened = false;
@@ -3058,29 +3055,10 @@ class _Planner {
           ContactAnswerKind.merge:
         final row = g != null ? googleRow[g] : graphRow[h];
         if (row == null) return dropped;
-        // The details it is about; none named, any of them.
-        final about = switch (answer.kind) {
-          ContactAnswerKind.merge => {...?answer.merge?.differing},
-          ContactAnswerKind.useValue => {
-            for (final f in ContactField.values)
-              if (SyncedContact.fromJson(answer.value)[f] != null) f,
-          },
-          _ => answer.fields.isEmpty
-              ? ContactField.values.toSet()
-              : answer.fields,
-        };
         // Another answer about the pair is carried out by this run: this
-        // one waits for the next, and is not lost with its item. Not where
-        // both are about one detail: the answers still listed come before
-        // those an earlier run left, so the later of the two would be the
-        // older. A Merge looks at the contacts again before it writes.
-        if (row.done) {
-          return answer.kind == ContactAnswerKind.merge ||
-                  !row.answered.any(about.contains)
-              ? waiting
-              : dropped;
-        }
-        row.answered = about;
+        // one waits for the next, and is not lost with its item. The
+        // answers come in the order Ron gave them.
+        if (row.done) return waiting;
         final bothIds = row.googleName != null && row.graphId != null;
         // Held as refused, with both its contacts: only an answer can end
         // it (Retry sends the change refused again), so it is carried out

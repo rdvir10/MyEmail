@@ -2678,6 +2678,93 @@ void main() {
         expect(look.id, now.id);
       });
 
+      test('two answers about one detail, in either order: neither is lost',
+          () async {
+        for (final otherLast in [true, false]) {
+          h = Harness();
+          final ann = h.google.seed(
+            person('Ann', 'Lee', email: 'a@example.com', company: 'Acme'),
+          );
+          final annH = h.graph.seed(
+            outlook('Ann', 'Lee', email: 'a@example.com', company: 'Bolt'),
+          );
+          await h.firstSync();
+          h.google.editFromGmail(ann, {
+            'organizations': [
+              {'name': 'Core'},
+            ],
+          });
+          var status = await h.later();
+          final differing = status.needsALook.firstWhere(
+            (l) => l.kind == ContactReviewKind.differing,
+          );
+          final clash = status.needsALook.firstWhere(
+            (l) => l.kind == ContactReviewKind.clash,
+          );
+          expect(clash.losing, 'Bolt');
+          h.before = (r) async => throw http.ClientException('offline');
+          Future<void> first() =>
+              h.sync.answerLook(differing.id, ContactSyncChoice.useGoogle);
+          Future<void> other() =>
+              h.sync.answerLook(clash.id, ContactSyncChoice.useOther);
+          await (otherLast ? first() : other());
+          h.now = h.now.add(const Duration(seconds: 5));
+          await (otherLast ? other() : first());
+          await h.sync.stop();
+          h.before = null;
+          await h.later();
+          status = await h.later();
+          expect(status.needsALook, isEmpty, reason: '$otherLast');
+          for (final c in [h.google.person(ann), h.graph.contact(annH)]) {
+            // Use Gmail's last: Gmail's is Bolt by then, the other's value.
+            expect(companyOf(c), 'Bolt', reason: '$otherLast');
+          }
+        }
+      });
+
+      test('an item answered while the run that listed it goes on is asked '
+          'again where details are added to it', () async {
+        final (:ann, :annH, :look) = await annDiffering();
+        final pairId = (await h.pair()).pairId;
+        // What the run lists of its own as it saves its plan: answered
+        // before the pair's write is refused.
+        h.graph.refuse = (c) => '${c['personalNotes']}'.length > 30;
+        var listed = false;
+        h.before = (r) async {
+          if (listed || r.method != 'PATCH') return;
+          listed = true;
+          final saved = await h.store.saveReview(
+            ContactReview(
+              pairId: pairId,
+              kind: ContactReviewKind.differing.name,
+              googleName: ann,
+              graphId: annH,
+              data: jsonEncode({
+                'fields': ['birthday'],
+                'title': 'Ann Lee',
+              }),
+            ),
+          );
+          await h.store.answerReview(
+            saved.reviewId!,
+            jsonEncode({
+              'kind': 'useGoogle',
+              'googleName': ann,
+              'graphId': annH,
+              'fields': ['birthday'],
+            }),
+          );
+        };
+        final status = await merge(look);
+        expect(listed, isTrue);
+        final back = status.needsALook.firstWhere(
+          (l) => l.kind == ContactReviewKind.differing,
+        );
+        expect(back.answer, isNull);
+        expect(back.fields, containsAll(look.fields));
+        expect(back.fields, contains(ContactField.birthday));
+      });
+
       test('Use the other on a clash and Merge on the same pair, both queued: '
           'neither is lost', () async {
         final (:ann, :annH, :look) = await annDiffering();

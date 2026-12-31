@@ -4623,8 +4623,7 @@ void main() {
       expect(both.graphWrite!.target.text(ContactField.company), 'Lost');
     });
 
-    test('two answers about one pair: the second waits, unless both are '
-        'about one detail', () {
+    test('two answers about one pair: the second waits', () {
       final base = person(
         given: 'Ann',
         family: 'Cole',
@@ -4636,32 +4635,18 @@ void main() {
         graphId: 'H1',
         value: SyncedContact({f: 'Lost'}).toJson(),
       );
-      List<ContactAnswerOutcome> outcomes(ContactAnswer second) => run(
-        google: [g('people/c1', base)],
-        graph: [h('H1', base)],
-        links: [link(1, 'people/c1', 'H1', base: base)],
-        answers: [value(ContactField.company), second],
-      ).answers;
-      const applied = ContactAnswerOutcome.applied;
-      expect(outcomes(value(ContactField.jobTitle)), [
-        applied,
-        ContactAnswerOutcome.waiting,
-      ]);
-      expect(outcomes(value(ContactField.company)), [
-        applied,
-        ContactAnswerOutcome.dropped,
-      ]);
-      expect(
-        outcomes(
-          const ContactAnswer(
-            ContactAnswerKind.useGoogle,
-            googleName: 'people/c1',
-            graphId: 'H1',
-            fields: {ContactField.company},
-          ),
-        ),
-        [applied, ContactAnswerOutcome.dropped],
-      );
+      for (final second in [ContactField.company, ContactField.jobTitle]) {
+        final plan = run(
+          google: [g('people/c1', base)],
+          graph: [h('H1', base)],
+          links: [link(1, 'people/c1', 'H1', base: base)],
+          answers: [value(ContactField.company), value(second)],
+        );
+        expect(plan.answers, [
+          ContactAnswerOutcome.applied,
+          ContactAnswerOutcome.waiting,
+        ]);
+      }
     });
 
     test('Use Hadco\'s never drops what Outlook cannot hold', () {

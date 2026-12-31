@@ -2060,7 +2060,9 @@ class _Run {
   }
 
   /// Every answer queued: on Needs a look items, on the brakes' questions,
-  /// and those planned by a run that stopped before it finished.
+  /// and those planned by a run that stopped before it finished. The oldest
+  /// first, those of a stopped run before any: of two about one pair the
+  /// second waits for the next run, and must not be the older.
   void _answers() {
     void add(Map<String, Object?>? json, _AnswerSource source) {
       final answer = _answerOf(json);
@@ -2069,12 +2071,22 @@ class _Run {
       answerSources.add(source);
     }
 
-    for (final r in reviews) {
-      if (r.answer == null || r.reviewId == null) continue;
-      add(_decode(r.answer), _AnswerSource.review(r.reviewId!));
-    }
     for (final (i, a) in held.pending.indexed) {
       add(a, _AnswerSource.pending(i));
+    }
+    final answered = [
+      for (final r in reviews)
+        if (r.answer != null && r.reviewId != null) r,
+    ];
+    mergeSort(
+      answered,
+      compare: (a, b) => switch ((a.answeredAt, b.answeredAt)) {
+        (final x?, final y?) => x.compareTo(y),
+        _ => 0,
+      },
+    );
+    for (final r in answered) {
+      add(_decode(r.answer), _AnswerSource.review(r.reviewId!));
     }
     for (final q in held.questions) {
       if (q.kind == ContactSyncQuestionKind.emptyAnswer) {
@@ -2599,7 +2611,8 @@ class _Run {
   /// [was], a Merge's item that cannot be put back because this run listed
   /// one of its own for the pair (the details the Merge could not join, or
   /// what still differed): its details are added to that one, which would
-  /// else be all that is said of the pair.
+  /// else be all that is said of the pair. An answer given on it since was
+  /// about fewer, so it is asked again.
   Future<void> _addDetails(ContactReview was) async {
     final now = (await store.reviews(pairId)).firstWhereOrNull(
       (r) =>
@@ -2618,6 +2631,8 @@ class _Run {
     final fields = {..._Look.fieldsOf(before), ..._Look.fieldsOf(data)};
     await store.saveReview(
       ContactReview(
+        // With its id: any answer goes.
+        reviewId: now.reviewId,
         pairId: pairId,
         kind: now.kind,
         googleName: now.googleName,
@@ -3302,6 +3317,9 @@ class _Run {
       ];
       await store.saveReview(
         ContactReview(
+          // With its id, any answer goes: one given since was about fewer
+          // details.
+          reviewId: more.isEmpty ? null : r.reviewId,
           pairId: pairId,
           kind: r.kind,
           googleName: r.googleName,
