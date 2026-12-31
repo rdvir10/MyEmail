@@ -229,7 +229,10 @@ class CopiesMerge {
 /// photo, when it has one, in place of the synced copy's, whether or not
 /// anything else differs now; without, an answer never touches the photo,
 /// and the synced copy's own stays, never written over unasked. The
-/// details only some copy has are added either way. The outcome is then same or adds, with
+/// details only some copy has are added either way. The copies in [sure] are
+/// copies because Ron said so: joined to the synced one whatever they have
+/// in common, and a name of theirs it lacks is kept as its nickname. The
+/// outcome is then same or adds, with
 /// no differences, and the [CopiesMerge.fingerprint] that of the
 /// differences it settled, so the runner can check they are those Ron
 /// saw. An answer naming no copy is no answer. A copy given twice, or
@@ -241,18 +244,79 @@ CopiesMerge mergeCopies(
   List<OutlookCopy> others, {
   String? keep,
   bool keepsPhoto = false,
+  Set<String> sure = const {},
   required ContactNormaliser norm,
 }) {
   final ids = {kept.id};
   final copies = [
     for (final c in others)
-      if (ids.add(c.id)) _lifted(c),
+      if (ids.add(c.id))
+        sure.contains(c.id) ? _named(_lifted(c), kept) : _lifted(c),
   ];
-  final merger = _Merger(_lifted(kept), copies, norm)..run();
+  final merger = _Merger(_lifted(kept), copies, norm, sure)..run();
   final chosen = keep == kept.id
       ? merger.kept
       : copies.firstWhereOrNull((c) => c.id == keep);
   return merger.result(chosen, keepsPhoto: keepsPhoto);
+}
+
+/// [c], a copy because Ron said so, with a name the synced copy [kept] does
+/// not hold kept as its nickname, or where it has one, as a line in its
+/// notes: the name parts are not compared, and it would go with the copy.
+OutlookCopy _named(OutlookCopy c, OutlookCopy kept) {
+  List<String> words(Object? s) => [
+    for (final w in (s is String ? s : '').toLowerCase().split(
+      RegExp(r'[^\p{L}\p{N}\p{M}]+', unicode: true),
+    ))
+      if (w.isNotEmpty) w,
+  ];
+  String nameOf(OutlookCopy o) {
+    final parts = [
+      for (final p in ['givenName', 'middleName', 'surname', 'generation'])
+        if (o.json[p] case final String s when s.trim().isNotEmpty) s.trim(),
+    ];
+    final shown = o.json['displayName'];
+    return parts.isNotEmpty
+        ? parts.join(' ')
+        : shown is String
+        ? shown.trim()
+        : '';
+  }
+
+  final name = nameOf(c);
+  final mine = ' ${words(nameOf(kept)).join(' ')} ';
+  final theirs = words(name);
+  if (theirs.isEmpty || mine.contains(' ${theirs.join(' ')} ')) return c;
+  // A name that is only the contact's own email address says nothing more.
+  final emails = c.json['emailAddresses'];
+  if (emails is List &&
+      emails.any(
+        (e) =>
+            e is Map &&
+            const ListEquality<String>().equals(words(e['address']), theirs),
+      )) {
+    return c;
+  }
+  final nick = c.json['nickName'];
+  if (nick is! String || nick.trim().isEmpty) {
+    return OutlookCopy(
+      id: c.id,
+      json: {...c.json, 'nickName': name},
+      photo: c.photo,
+    );
+  }
+  final notes = c.json['personalNotes'];
+  return OutlookCopy(
+    id: c.id,
+    json: {
+      ...c.json,
+      'personalNotes': [
+        if (notes is String && notes.trim().isNotEmpty) notes,
+        'Other name: $name',
+      ].join('\n'),
+    },
+    photo: c.photo,
+  );
 }
 
 /// [c] with each detail only Outlook keeps that it was read with (among
@@ -459,11 +523,14 @@ class _Items {
 }
 
 class _Merger {
-  _Merger(this.kept, this.others, this.norm);
+  _Merger(this.kept, this.others, this.norm, this.sure);
 
   final OutlookCopy kept;
   final List<OutlookCopy> others;
   final ContactNormaliser norm;
+
+  /// The copies Ron said are of this person: joined by his word.
+  final Set<String> sure;
 
   final patch = <String, Object?>{};
   String? photoFrom;
@@ -651,8 +718,9 @@ class _Merger {
 
   String? _mobileKey(Object? v) => _phoneKey(_string(v));
 
-  /// Whether [c]'s mobile is another copy's too.
+  /// Whether [c]'s mobile is another copy's too, or Ron vouched for [c].
   bool _sharesMobile(OutlookCopy c) {
+    if (sure.contains(c.id)) return true;
     final mobile = _mobiles[c.id];
     return mobile != null &&
         _all.any((o) => o.id != c.id && _mobiles[o.id] == mobile);
@@ -673,8 +741,12 @@ class _Merger {
       if (_mobiles[c.id] case final mobile?) 'mobile $mobile',
     };
 
-    final joined = {kept.id};
-    final reached = keys(kept);
+    final joined = {kept.id, ...sure};
+    final reached = {
+      ...keys(kept),
+      for (final c in others)
+        if (sure.contains(c.id)) ...keys(c),
+    };
     for (var grew = true; grew;) {
       grew = false;
       for (final c in others) {

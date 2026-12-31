@@ -2206,6 +2206,39 @@ class _LooksScreenState extends ConsumerState<_LooksScreen> {
     }
   }
 
+  /// The likely matches, on a screen of their own: those shown now.
+  Future<void> _openMatches(
+    List<ContactSyncLook> looks,
+    String graphName,
+  ) async {
+    final versions = {for (final l in looks) l.id: _versionOf(l)};
+    final done = await ContactSyncScreen._putOver(
+      context,
+      () => Navigator.of(context).push<({Set<int> taken, int asked})>(
+        MaterialPageRoute(
+          builder: (_) => _MatchesScreen(looks: looks, graphName: graphName),
+        ),
+      ),
+    );
+    if (done == null) return;
+    _given(
+      {for (final id in done.taken) id: ?versions[id]},
+      ContactSyncChoice.samePerson,
+    );
+    _readAgain();
+    final not = done.asked - done.taken.length;
+    if (not > 0 && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        duration: kBottomMessage,
+        content: Text(
+          '${_count(not, 'contact has', 'contacts have')} changed since, and '
+          '${not == 1 ? 'was' : 'were'} left as '
+          '${not == 1 ? 'it is' : 'they are'}. Look again.',
+        ),
+      ));
+    }
+  }
+
   /// Each item's version, worked out once for each item as listed: a done
   /// item is drawn again at every status, up to four times a second while
   /// a sync runs.
@@ -2229,6 +2262,10 @@ class _LooksScreenState extends ConsumerState<_LooksScreen> {
   /// above the items if two or more pairs differed then; one that comes
   /// later goes under them, so that its coming pushes nothing down.
   bool? _boxOnTop;
+
+  /// The box for the likely matches: there from the first status or not at
+  /// all this visit, so that it pushes nothing down.
+  bool? _matchesShown;
 
   /// The box has been shown this visit: it stays until the screen is left,
   /// its buttons off with fewer than two pairs left, so that its going
@@ -2330,6 +2367,11 @@ class _LooksScreenState extends ConsumerState<_LooksScreen> {
       for (final l in looks)
         if (_waitsDiffering(l)) l,
     ];
+    final matching = [
+      for (final l in looks)
+        if (l.answer == null && l.matches.isNotEmpty) l,
+    ];
+    if (status != null) _matchesShown ??= matching.length > 1;
     if (status != null) _boxOnTop ??= differing.length > 1;
     if (differing.length > 1) _boxShown = true;
     if (_boxShown && (_named.isEmpty || !(_boxOnTop ?? false))) {
@@ -2368,6 +2410,13 @@ class _LooksScreenState extends ConsumerState<_LooksScreen> {
             top: 16,
           ),
           if (shown.isEmpty) const _Para('Nothing needs a look.'),
+          if (_matchesShown ?? false)
+            _MatchesBox(
+              looks: matching,
+              onOpen: matching.isEmpty
+                  ? null
+                  : () => _openMatches(matching, graphName),
+            ),
           if (box != null && (_boxOnTop ?? false)) box,
           for (final (:look, :listed) in shown) ...[
             const Divider(height: 1),
@@ -2890,6 +2939,329 @@ String _keptWhere(ContactKept k) => switch (k.place) {
       _ => 'in the notes',
     };
 
+/// How many of the contacts listed may be someone already on the other
+/// side, and the way to answer them together.
+class _MatchesBox extends StatelessWidget {
+  const _MatchesBox({required this.looks, required this.onOpen});
+
+  final List<ContactSyncLook> looks;
+  final VoidCallback? onOpen;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final likely = looks.where((l) => _likelyOf(l) != null).length;
+    return Container(
+      key: const ValueKey('contact-sync-matches'),
+      margin: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            looks.isEmpty
+                ? 'New contacts that may be someone you have'
+                : '${_count(looks.length, 'new contact', 'new contacts')} '
+                    'may be someone you have',
+            style: theme.textTheme.titleSmall,
+          ),
+          const SizedBox(height: 4),
+          Text(
+            looks.isEmpty
+                ? 'Nothing left to answer.'
+                : 'On one list, to answer together: $likely ticked for you, '
+                    'the rest for you to look at.',
+            style: theme.textTheme.bodySmall
+                ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+          ),
+          const SizedBox(height: 10),
+          FilledButton(
+            key: const ValueKey('contact-sync-matches:open'),
+            onPressed: onOpen,
+            child: const Text('Likely matches\u2026'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// The candidate [l] is plainly the same person as: its only one, and
+/// likely. With several, who it is is Ron's to say.
+String? _likelyOf(ContactSyncLook l) {
+  final only = l.matches.entries.singleOrNull;
+  return only != null && l.candidates.length == 1 && only.value.match.likely
+      ? only.key
+      : null;
+}
+
+/// Likely matches: each new contact with who it may be, what the two have
+/// in common and what they do not, ticked where they are plainly one
+/// person. Nothing happens before a button at the top. Pops with the ids
+/// taken and how many were asked; backed out of, with nothing.
+class _MatchesScreen extends ConsumerStatefulWidget {
+  const _MatchesScreen({required this.looks, required this.graphName});
+
+  final List<ContactSyncLook> looks;
+  final String graphName;
+
+  @override
+  ConsumerState<_MatchesScreen> createState() => _MatchesScreenState();
+}
+
+class _MatchesScreenState extends ConsumerState<_MatchesScreen>
+    with _WaitsForFront {
+  /// Who each contact ticked is, by item.
+  late final Map<int, String> _chosen = {
+    for (final l in widget.looks) l.id: ?_likelyOf(l),
+  };
+
+  /// Those ticked to begin with first, then the rest, in the order listed:
+  /// a tick moves nothing.
+  late final List<ContactSyncLook> _ticked = [
+    for (final l in widget.looks)
+      if (_chosen.containsKey(l.id)) l,
+  ];
+  late final List<ContactSyncLook> _others = [
+    for (final l in widget.looks)
+      if (!_chosen.containsKey(l.id)) l,
+  ];
+
+  bool _working = false;
+  String? _said;
+  Object? _problem;
+
+  Future<void> _go({required bool backup}) async {
+    final sync = ref.read(mailEngineProvider).contactSync;
+    final navigator = Navigator.of(context);
+    final route = ModalRoute.of(context);
+    bool open() => mounted && (route?.isActive ?? true);
+    // What was ticked as the button was tapped, whatever is tapped while a
+    // backup is saved.
+    final asks = {
+      for (final l in widget.looks)
+        if (_chosen[l.id] case final id?)
+          if (l.matchVersion(id) case final version?)
+            l.id: ContactMatchAsk(version: version, candidateId: id),
+    };
+    setState(() {
+      _working = true;
+      _said = null;
+      _problem = null;
+    });
+    try {
+      if (backup &&
+          !await _backUp(
+            open,
+            graphName: widget.graphName,
+            onNotSaved: (said) => setState(() => _said = said),
+          )) {
+        return;
+      }
+      final taken = await sync.answerMatches(asks);
+      if (open()) navigator.pop((taken: taken, asked: asks.length));
+    } catch (e) {
+      if (mounted) setState(() => _problem = e);
+    } finally {
+      if (mounted) setState(() => _working = false);
+    }
+  }
+
+  void _choose(ContactSyncLook l, String? id) => setState(() {
+        if (id == null) {
+          _chosen.remove(l.id);
+        } else {
+          _chosen[l.id] = id;
+        }
+      });
+
+  @override
+  Widget build(BuildContext context) {
+    final n = _chosen.length;
+    final spares = widget.looks
+        .where((l) => l.matches[_chosen[l.id]]?.spare ?? false)
+        .length;
+    return Scaffold(
+      appBar: AppBar(title: const Text('Likely matches'), centerTitle: false),
+      body: _Body(
+        children: [
+          const _Para(
+            'Each is new on one side and may be someone already on the '
+            'other. Tick those who are the same person. Nothing changes '
+            'until you tap a button here.',
+            top: 16,
+          ),
+          _Para(
+            key: const ValueKey('contact-sync-matches:count'),
+            n == 0
+                ? 'None ticked.'
+                : '$n ticked: ${[
+                    if (n > spares) '${n - spares} to pair',
+                    if (spares > 0)
+                      '${_count(spares, 'extra copy', 'extra copies')} in '
+                          "${widget.graphName} to make one with the contact "
+                          "already synced, and move to Outlook's Deleted "
+                          'Items',
+                  ].join(', ')}.',
+          ),
+          _Buttons([
+            FilledButton(
+              key: const ValueKey('contact-sync-matches:backup'),
+              onPressed: _working || n == 0 ? null : () => _go(backup: true),
+              child: Text('Save backup and approve $n'),
+            ),
+            TextButton(
+              key: const ValueKey('contact-sync-matches:now'),
+              onPressed: _working || n == 0 ? null : () => _go(backup: false),
+              child: const Text('Approve without a backup'),
+            ),
+          ]),
+          if (_working) const _Working(),
+          if (_said case final said?) _Para(said),
+          if (_problem case final e?)
+            _Problem(doing: 'Answering for the contacts', error: e),
+          if (_ticked.isNotEmpty) ...[
+            _Heading('Plainly the same person (${_ticked.length})'),
+            for (final l in _ticked) ..._tile(l),
+          ],
+          if (_others.isNotEmpty) ...[
+            _Heading('For you to look at (${_others.length})'),
+            for (final l in _others) ..._tile(l),
+          ],
+        ],
+      ),
+    );
+  }
+
+  List<Widget> _tile(ContactSyncLook l) => [
+        const Divider(height: 1),
+        _MatchTile(
+          look: l,
+          graphName: widget.graphName,
+          chosen: _chosen[l.id],
+          onChoose: _working ? null : (id) => _choose(l, id),
+        ),
+      ];
+}
+
+/// One contact on Likely matches: who it may be, a row to tick for each.
+class _MatchTile extends StatelessWidget {
+  const _MatchTile({
+    required this.look,
+    required this.graphName,
+    required this.chosen,
+    required this.onChoose,
+  });
+
+  final ContactSyncLook look;
+  final String graphName;
+  final String? chosen;
+
+  /// A row tapped: that one, or null where it was ticked.
+  final void Function(String? candidateId)? onChoose;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final here = _sideName(look.side ?? ContactSide.google, graphName);
+    return Padding(
+      key: ValueKey('contact-sync-match:${look.id}'),
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(_title(look.title), style: theme.textTheme.titleSmall),
+          Text(
+            'New in $here',
+            style: theme.textTheme.bodySmall
+                ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+          ),
+          for (final c in look.candidates)
+            if (look.matches[c.id] case final m?) _row(context, c, m),
+        ],
+      ),
+    );
+  }
+
+  Widget _row(
+    BuildContext context,
+    ContactSyncCandidate c,
+    ContactSyncMatch m,
+  ) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final muted =
+        theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant);
+    final picked = chosen == c.id;
+    final match = m.match;
+    final choose = onChoose;
+    return Semantics(
+      checked: picked,
+      enabled: choose != null,
+      child: InkWell(
+        key: ValueKey('contact-sync-match:${look.id}:${c.id}'),
+        onTap: choose == null ? null : () => choose(picked ? null : c.id),
+        borderRadius: BorderRadius.circular(6),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 10),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(
+                picked ? Icons.check_box : Icons.check_box_outline_blank,
+                size: 22,
+                color: picked ? scheme.primary : scheme.onSurfaceVariant,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      m.spare
+                          ? 'An extra copy of ${_title(c.title)}, already '
+                              'synced'
+                          : 'Same person as ${_title(c.title)}',
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      match.common.isEmpty
+                          ? match.sameName
+                              ? 'In common: only the name'
+                              : 'In common: nothing'
+                          : 'In common: ${match.common.join(', ')}',
+                      style: muted,
+                    ),
+                    for (final (f, value) in match.adds)
+                      Text(
+                        'Only here: ${_fieldLabel(f)} ${_cut(value)}',
+                        style: muted,
+                      ),
+                    for (final (f, mine, theirs) in match.differs)
+                      Text(
+                        'Differs: ${_fieldLabel(f)} ${_cut(mine)}, there '
+                        '${_cut(theirs)}',
+                        style: muted?.copyWith(color: scheme.error),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Notes can run to pages: enough to know them by.
+  static String _cut(String s) =>
+      s.characters.length > 120 ? '${s.characters.take(120)}\u2026' : s;
+}
+
 /// Merge all: every contact with what it will hold in both address books,
 /// and the only question asked before they are merged. Pops with the ids
 /// taken; backed out of, with nothing.
@@ -2917,32 +3289,6 @@ class _MergeAllScreenState extends ConsumerState<_MergeAllScreen>
   String? _said;
   Object? _problem;
 
-  /// Both address books saved as two files, as Save backup saves them:
-  /// true once both are. Backed out of either, nothing is merged.
-  Future<bool> _backUp(bool Function() open) async {
-    final files = ref.read(backupFilesProvider);
-    final backup = await ref.read(mailEngineProvider).contactSync.backup();
-    if (!open() || !await _untilInFront() || !open()) return false;
-    final saved = <ContactSide>{};
-    for (final file in backup) {
-      final ok = await files.save(
-        fileName: file.fileName,
-        contents: file.contents,
-        mimeType: file.mimeType,
-        dialogTitle:
-            "Save ${_sideName(file.side, widget.graphName)}'s contacts",
-      );
-      if (!open()) return false;
-      if (!ok) break;
-      saved.add(file.side);
-    }
-    if (saved.length == ContactSide.values.length) return true;
-    setState(
-      () => _said = 'A backup file was not saved, so nothing is merged.',
-    );
-    return false;
-  }
-
   Future<void> _go({required bool backup}) async {
     final sync = ref.read(mailEngineProvider).contactSync;
     final navigator = Navigator.of(context);
@@ -2954,7 +3300,14 @@ class _MergeAllScreenState extends ConsumerState<_MergeAllScreen>
       _problem = null;
     });
     try {
-      if (backup && !await _backUp(open)) return;
+      if (backup &&
+          !await _backUp(
+            open,
+            graphName: widget.graphName,
+            onNotSaved: (said) => setState(() => _said = said),
+          )) {
+        return;
+      }
       final taken = await sync.mergeLooks({
         for (final r in widget.ready) r.look.id: r.ask,
       });
@@ -3071,6 +3424,34 @@ mixin _WaitsForFront<W extends ConsumerStatefulWidget> on ConsumerState<W> {
       back.dispose();
       if (identical(_front, front)) _front = null;
     }
+  }
+
+  /// Both address books saved as two files, as Save backup saves them:
+  /// true once both are. Backed out of either, nothing is merged.
+  Future<bool> _backUp(
+    bool Function() open, {
+    required String graphName,
+    required void Function(String said) onNotSaved,
+  }) async {
+    final files = ref.read(backupFilesProvider);
+    final backup = await ref.read(mailEngineProvider).contactSync.backup();
+    if (!open() || !await _untilInFront() || !open()) return false;
+    final saved = <ContactSide>{};
+    for (final file in backup) {
+      final ok = await files.save(
+        fileName: file.fileName,
+        contents: file.contents,
+        mimeType: file.mimeType,
+        dialogTitle:
+            "Save ${_sideName(file.side, graphName)}'s contacts",
+      );
+      if (!open()) return false;
+      if (!ok) break;
+      saved.add(file.side);
+    }
+    if (saved.length == ContactSide.values.length) return true;
+    onNotSaved('A backup file was not saved, so nothing is merged.');
+    return false;
   }
 
   @override
@@ -4421,7 +4802,13 @@ String _lookLine(ContactSyncLook l, String graphName) {
               'in common.',
         _ => 'It could not be placed safely, so it was not copied.',
       };
-      return 'New in ${side(here)}. $why';
+      // Every one it may be is paired already: what Same person does then.
+      final spare = l.matches.isNotEmpty && l.matches.values.every((m) => m.spare)
+          ? ' Same person makes it one with the contact already synced: what '
+              'only this one holds is added there, and this one goes to '
+              "Outlook's Deleted Items."
+          : '';
+      return 'New in ${side(here)}. $why$spare';
     case ContactReviewKind.differing when l.merge != null:
       return 'In both, and paired. These details differ. Merge keeps both: '
           'the value marked is the one to go by, and the other is kept too.';

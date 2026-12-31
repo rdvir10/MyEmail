@@ -108,6 +108,7 @@ void main() {
     List<ContactJournalEntry> journal = const [],
     List<ContactBinInput> bin = const [],
     List<ContactAnswer> answers = const [],
+    Map<String, String> spares = const {},
     int? expectedGoogle,
     int? expectedGraph,
   }) => planContactSync(
@@ -125,6 +126,7 @@ void main() {
       journal: journal,
       bin: bin,
       answers: answers,
+      spares: spares,
       expectedGoogle: expectedGoogle,
       expectedGraph: expectedGraph,
       phoneRegion: 'US',
@@ -4532,6 +4534,146 @@ void main() {
       expect(pair.fromAnswer, isTrue);
       expect(pair.graphWrite!.fields, {ContactField.emails});
       expect(plan.reviews.single.kind, ContactReviewKind.differing);
+    });
+
+    group('Same person, the other already paired', () {
+      final other = person(given: 'Ann', family: 'Cole', mobile: '555 0100');
+      ContactLinkInput waiting(int id, {String? google, String? graph}) => link(
+        id,
+        google,
+        graph,
+        base: other,
+        state: ContactLinkState.held,
+        reason: ContactHeldReason.waiting,
+      );
+      ContactAnswer same(String google, String graph) => ContactAnswer(
+        ContactAnswerKind.samePerson,
+        googleName: google,
+        graphId: graph,
+      );
+
+      test('a Hadco contact is a spare copy of the synced one, whatever they '
+          'have in common; the pair is untouched', () {
+        final plan = run(
+          google: [g('people/c1', ann)],
+          graph: [h('H1', ann), h('H2', other)],
+          links: [
+            link(1, 'people/c1', 'H1', base: ann),
+            waiting(2, graph: 'H2'),
+          ],
+          answers: [same('people/c1', 'H2')],
+        );
+        expect(plan.spares, {'H2': 'H1'});
+        final held = byLink(plan, 2)!;
+        expect(held.state, ContactLinkState.held);
+        expect(held.reason, ContactHeldReason.duplicate);
+        final group = plan.duplicates.single;
+        expect(group.googleSynced, 'people/c1');
+        expect(group.graphSynced, 'H1');
+        expect(group.graphCopies, ['H2']);
+        expect(plan.links.where((l) => l.create != null), isEmpty);
+        expect(plan.reviews, isEmpty);
+        expect(plan.answers.single, ContactAnswerOutcome.applied);
+      });
+
+      test('given another name since it was shown, it is asked again', () {
+        final plan = run(
+          google: [g('people/c1', ann)],
+          graph: [
+            h('H1', ann),
+            h(
+              'H2',
+              person(given: 'Bo', family: 'Dale', emails: ['ann@x.example']),
+              key: 'key2',
+            ),
+          ],
+          links: [
+            link(1, 'people/c1', 'H1', base: ann),
+            waiting(2, graph: 'H2'),
+          ],
+          answers: [same('people/c1', 'H2')],
+        );
+        expect(plan.spares, isEmpty);
+        expect(plan.answers.single, ContactAnswerOutcome.dropped);
+        expect(plan.reviews.single.kind, ContactReviewKind.newContact);
+        expect(byLink(plan, 2)!.reason, ContactHeldReason.waiting);
+      });
+
+      test('one named at an earlier run stays a spare of that contact', () {
+        final plan = run(
+          google: [g('people/c1', ann)],
+          graph: [h('H1', ann), h('H2', other)],
+          links: [
+            link(1, 'people/c1', 'H1', base: ann),
+            link(
+              2,
+              null,
+              'H2',
+              base: other,
+              state: ContactLinkState.held,
+              reason: ContactHeldReason.duplicate,
+            ),
+          ],
+          spares: {'H2': 'H1'},
+        );
+        expect(plan.spares, {'H2': 'H1'});
+        expect(plan.duplicates.single.graphCopies, ['H2']);
+      });
+
+      test('its contact no longer paired, it is a spare no more', () {
+        final plan = run(
+          graph: [h('H2', other)],
+          graphGone: {'H1'},
+          links: [
+            link(1, 'people/c1', 'H1', base: ann),
+            link(
+              2,
+              null,
+              'H2',
+              base: other,
+              state: ContactLinkState.held,
+              reason: ContactHeldReason.duplicate,
+            ),
+          ],
+          spares: {'H2': 'H1'},
+        );
+        expect(plan.spares, isEmpty);
+      });
+
+      test('a Gmail contact is held as a copy: nothing in Gmail is merged',
+          () {
+        final plan = run(
+          google: [g('people/c1', ann), g('people/c2', other)],
+          graph: [h('H1', ann)],
+          links: [
+            link(1, 'people/c1', 'H1', base: ann),
+            waiting(2, google: 'people/c2'),
+          ],
+          answers: [same('people/c2', 'H1')],
+        );
+        expect(plan.spares, isEmpty);
+        expect(byLink(plan, 2)!.reason, ContactHeldReason.duplicate);
+        expect(plan.answers.single, ContactAnswerOutcome.applied);
+      });
+
+      test('two Hadco contacts for one Gmail contact at once: the first is '
+          'paired, the second waits for the next run', () {
+        final plan = run(
+          google: [g('people/c1', ann)],
+          graph: [h('H1', other), h('H2', other)],
+          links: [
+            waiting(1, google: 'people/c1'),
+            waiting(2, graph: 'H1'),
+            waiting(3, graph: 'H2'),
+          ],
+          answers: [same('people/c1', 'H1'), same('people/c1', 'H2')],
+        );
+        expect(byGoogle(plan, 'people/c1')!.graphId, 'H1');
+        expect(
+          plan.answers,
+          [ContactAnswerOutcome.applied, ContactAnswerOutcome.waiting],
+        );
+      });
     });
 
     test('Copy it anyway copies; Leave it out holds', () {

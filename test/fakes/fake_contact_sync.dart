@@ -246,6 +246,23 @@ class FakeContactSync implements ContactSyncService {
     return mergeLooksTakes ?? looks.keys.toSet();
   }
 
+  /// Each [answerMatches] call.
+  final List<Map<int, ContactMatchAsk>> matched = [];
+
+  /// What [answerMatches] throws, as [allDifferingFailure].
+  Object? answerMatchesFailure;
+
+  /// The items [answerMatches] says it took; null: all it was given.
+  Set<int>? answerMatchesTakes;
+
+  @override
+  Future<Set<int>> answerMatches(Map<int, ContactMatchAsk> looks) async {
+    calls.add('answerMatches');
+    if (answerMatchesFailure case final failure?) throw failure;
+    matched.add(looks);
+    return answerMatchesTakes ?? looks.keys.toSet();
+  }
+
   @override
   Future<void> restore(int deletedId) async {
     calls.add('restore');

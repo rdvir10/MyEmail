@@ -3,11 +3,13 @@ import 'dart:convert';
 import 'package:cryptography/dart.dart' show DartSha256;
 import 'package:flutter/foundation.dart' show immutable;
 
+import '../../domain/contact_match.dart';
 import '../../domain/contact_merge.dart';
 import '../../domain/error_report.dart';
 import '../../domain/synced_contact.dart' show ContactField, ContactSide;
 import 'contact_sync_planner.dart' show ContactReviewKind, ContactReviewReason;
 
+export '../../domain/contact_match.dart' show ContactMatch;
 export '../../domain/contact_merge.dart'
     show ContactKept, ContactMerge, ContactMergeDraft, ContactPick;
 export '../../domain/synced_contact.dart' show ContactField, ContactSide;
@@ -174,6 +176,14 @@ abstract interface class ContactSyncService {
   /// Ron saw them, and lists the item again when they are not.
   Future<Set<int>> mergeLooks(Map<int, ContactMergeAsk> looks);
 
+  /// Same person, for each of [looks] by [ContactSyncLook.id], with the
+  /// contact Ron approved for it: all saved in one step and queued for a
+  /// run that starts at once. Only those still listed, with no answer yet,
+  /// and with both contacts as they were shown
+  /// ([ContactSyncLook.matchVersion]) are taken; the ids of those. Throws
+  /// [ContactSyncRefused] when there were none.
+  Future<Set<int>> answerMatches(Map<int, ContactMatchAsk> looks);
+
   /// Restore a contact from Recently deleted ([ContactSyncDeleted.id]),
   /// queued for a run that starts at once.
   Future<void> restore(int deletedId);
@@ -292,6 +302,10 @@ class NoContactSync implements ContactSyncService {
 
   @override
   Future<Set<int>> mergeLooks(Map<int, ContactMergeAsk> looks) async =>
+      const {};
+
+  @override
+  Future<Set<int>> answerMatches(Map<int, ContactMatchAsk> looks) async =>
       const {};
 
   @override
@@ -846,6 +860,7 @@ class ContactSyncLook {
     this.losingSide,
     this.choices = const [],
     this.merge,
+    this.matches = const {},
     this.answer,
     this.createdAt,
   });
@@ -884,9 +899,20 @@ class ContactSyncLook {
   /// one the sync writes to now.
   final ContactMergeDraft? merge;
 
+  /// For a new contact: how it compares with each of [candidates] that
+  /// Same person can be said of now, by id.
+  final Map<String, ContactSyncMatch> matches;
+
   /// The answer queued, waiting for a run.
   final ContactSyncChoice? answer;
   final DateTime? createdAt;
+
+  /// The version of this item and of its contact and [candidateId] as
+  /// compared; null where the two are not.
+  String? matchVersion(String candidateId) => switch (matches[candidateId]) {
+    final m? => '$version:${m.spare}:${m.match.version}',
+    null => null,
+  };
 
   /// What the item shows, in a short stable form (the first 16 hex of a
   /// SHA-256, so no contact's values are in it): an answer for every pair
@@ -909,6 +935,28 @@ class ContactSyncLook {
       for (final b in hash.bytes.take(8)) b.toRadixString(16).padLeft(2, '0'),
     ].join();
   }
+}
+
+/// How a new contact compares with one it may be.
+@immutable
+class ContactSyncMatch {
+  const ContactSyncMatch({required this.spare, required this.match});
+
+  /// The other is already paired: this one, in Hadco, is a spare copy of
+  /// that pair's contact, compared with that one. Same person gives it what
+  /// only this one holds, and deletes this one.
+  final bool spare;
+  final ContactMatch match;
+}
+
+/// One match approved ([ContactSyncService.answerMatches]): who the contact
+/// is, and the version of the two as shown.
+@immutable
+class ContactMatchAsk {
+  const ContactMatchAsk({required this.version, required this.candidateId});
+
+  final String version;
+  final String candidateId;
 }
 
 /// One item to merge ([ContactSyncService.mergeLooks]): the draft's

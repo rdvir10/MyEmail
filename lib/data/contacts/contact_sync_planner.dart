@@ -309,6 +309,7 @@ class ContactSyncInput {
     this.journal = const [],
     this.bin = const [],
     this.answers = const [],
+    this.spares = const {},
     this.expectedGoogle,
     this.expectedGraph,
     required this.phoneRegion,
@@ -362,6 +363,10 @@ class ContactSyncInput {
   /// contact again, and its id here would hide his deleting it again.
   final List<ContactBinInput> bin;
   final List<ContactAnswer> answers;
+
+  /// Outlook contacts Ron said are spare copies ([ContactSyncPlan.spares])
+  /// that an earlier run left to merge.
+  final Map<String, String> spares;
 
   /// The counts kept for the empty-answers brake.
   final int? expectedGoogle;
@@ -1435,6 +1440,7 @@ class ContactSyncPlan {
     this.graphPassedOver = const {},
     this.mergedAway = const [],
     this.duplicates = const [],
+    this.spares = const {},
     this.heldBrakes = const [],
   });
 
@@ -1528,6 +1534,14 @@ class ContactSyncPlan {
   /// the rows (so an incremental run that read none of them lists them
   /// too), by title.
   final List<ContactDuplicateGroup> duplicates;
+
+  /// Outlook contacts that are spare copies of a synced person because Ron
+  /// said so (Same person, for a Gmail contact already paired), each with
+  /// the synced Outlook contact it is a copy of, both by id: held as
+  /// duplicates, in that person's group, whatever they have in common, and
+  /// merged into it by the run ([ContactHeldReason.duplicate]). Only those
+  /// whose synced contact is still paired.
+  final Map<String, String> spares;
 
   /// Every row a brake holds once the plan is carried out, one
   /// [ContactBrake] per kind, each item's details as this run sees them:
@@ -2995,8 +3009,54 @@ class _Planner {
             r != null &&
             r.state == ContactLinkState.paired &&
             (r.googleName != g || r.graphId != h);
-        if (pairedElsewhere(rg) || pairedElsewhere(rh)) return dropped;
-        if (rg?.done == true || rh?.done == true) return dropped;
+        // Paired by another answer this run: this one is for the next,
+        // which finds the other pair made.
+        if (rh?.done == true) return waiting;
+        if (pairedElsewhere(rh)) {
+          // A Gmail contact more for a Hadco one already paired: Gmail's
+          // copies are Ron's to merge, and it is held as one.
+          if (rg?.done == true || pairedElsewhere(rg)) return dropped;
+          _hold(
+            ContactSide.google,
+            g,
+            ContactHeldReason.duplicate,
+            linkId: rg?.id,
+          );
+          rg?.done = true;
+          _answered([(ContactSide.google, g)]);
+          return applied;
+        }
+        if (pairedElsewhere(rg)) {
+          // A Hadco contact more for a Gmail one already paired: a spare
+          // copy of that pair's, which this run merges into it.
+          final synced = rg!.graphId!;
+          if (_isGone(ContactSide.graph, synced) ||
+              _movedOut(ContactSide.graph, synced)) {
+            return waiting;
+          }
+          // Either given another name since the item was shown may be
+          // someone else now, and the copy is to be deleted: asked again.
+          bool renamed(ContactSide side, String id, SyncedContact? was) {
+            final name = was == null ? null : _personKey(was);
+            return name != null && name != _personKey(_detailsOf(side, id));
+          }
+
+          if (renamed(ContactSide.graph, h, rh?.input.graphDetails) ||
+              renamed(ContactSide.google, g, rg.input.googleDetails)) {
+            return dropped;
+          }
+          _hold(
+            ContactSide.graph,
+            h,
+            ContactHeldReason.duplicate,
+            linkId: rh?.id,
+          );
+          rh?.done = true;
+          spares[h] = synced;
+          _answered([(ContactSide.graph, h)]);
+          return applied;
+        }
+        if (rg?.done == true) return waiting;
         final keep = rg ?? rh;
         final other = rg != null && rh != null && rg != rh ? rh : null;
         _pairNew(
@@ -3566,6 +3626,18 @@ class _Planner {
         default:
           if (!_heldAlive(row)) {
             _add(ContactLinkPlan(linkId: row.id, removeRow: true));
+          } else if (row.reason == ContactHeldReason.waiting &&
+              _changed(row)) {
+            // Changed while it waits for Ron: kept as it now is, so that
+            // its item is judged by what it holds ([ContactMatch]).
+            final side = g != null ? ContactSide.google : ContactSide.graph;
+            _hold(
+              side,
+              (g ?? h)!,
+              ContactHeldReason.waiting,
+              linkId: row.id,
+            );
+            row.done = true;
           }
       }
     }
@@ -4066,6 +4138,41 @@ class _Planner {
         return byValues != 0 ? byValues : a.compareTo(b);
       });
 
+  /// The spare copies Ron named ([ContactSyncPlan.spares]).
+  final spares = <String, String>{};
+
+  /// The spare copies Ron named at an earlier run, not merged yet: held as
+  /// they are while the contact each is a copy of is paired. Once it is
+  /// not, a spare is a copy as any other, by the usual rules.
+  void _placeSpares() {
+    for (final MapEntry(key: id, value: synced) in input.spares.entries) {
+      final row = graphRow[id];
+      final to = graphRow[synced];
+      if (row == null ||
+          row.done ||
+          row.state != ContactLinkState.held ||
+          row.reason != ContactHeldReason.duplicate ||
+          !_alive(ContactSide.graph, id) ||
+          to == null ||
+          to.state != ContactLinkState.paired ||
+          !_alive(ContactSide.graph, synced) ||
+          !_alive(ContactSide.google, to.googleName!)) {
+        continue;
+      }
+      if (row.reopened) {
+        _hold(
+          ContactSide.graph,
+          id,
+          ContactHeldReason.duplicate,
+          linkId: row.id,
+        );
+      }
+      row.done = true;
+      _setStatus(ContactSide.graph, id, _Status.held);
+      spares[id] = synced;
+    }
+  }
+
   /// Copies of one person, placed (R2, R3): one copy each side synced,
   /// the rest held as duplicates, never copied, written, deleted or asked
   /// about. A member already paired keeps its pair, and every other copy
@@ -4085,6 +4192,7 @@ class _Planner {
   /// whose Gmail side was merged away, under that pair's "Merged in
   /// Gmail" item instead ([_unsyncedCopy]).
   void _placeCopies() {
+    _placeSpares();
     // A contact synced, for its copies: paired, or held with its partner
     // (moved out of Contacts, held by the change brake), whose pair stands.
     bool synced(ContactSide side, String id) {
@@ -4362,6 +4470,15 @@ class _Planner {
       }
     }
 
+    // Those Ron named are the group of the person he named, not of whoever
+    // they would be found with.
+    final named = <String, List<String>>{};
+    for (final MapEntry(key: id, value: synced) in spares.entries) {
+      if (pairOf.containsKey((graph, synced)) && copies.remove((graph, id))) {
+        named.putIfAbsent(synced, () => []).add(id);
+      }
+    }
+
     String? titleOf(ContactSide side, String? id) =>
         id == null ? null : _detailsOf(side, id).copyableName?.shown;
     final groups = <ContactDuplicateGroup>[];
@@ -4417,6 +4534,20 @@ class _Planner {
     }
     for (final MapEntry(key: name, value: members) in stray.entries) {
       add([?pairByName[name], ...members]);
+    }
+    for (final MapEntry(key: synced, value: ids) in named.entries) {
+      final at = groups.indexWhere((g) => g.graphSynced == synced);
+      final had = at < 0 ? null : groups.removeAt(at);
+      final g = pairOf[(graph, synced)]!.$1;
+      groups.add(
+        ContactDuplicateGroup(
+          title: had?.title ?? titleOf(google, g) ?? titleOf(graph, synced),
+          googleSynced: g,
+          graphSynced: synced,
+          googleCopies: had?.googleCopies ?? const [],
+          graphCopies: [...?had?.graphCopies, ...ids]..sort(),
+        ),
+      );
     }
     return groups
       ..sort((a, b) {
@@ -5330,6 +5461,7 @@ class _Planner {
       graphPassedOver: Set.unmodifiable(graphPassedOver),
       mergedAway: List.unmodifiable(mergedAway),
       duplicates: duplicates,
+      spares: Map.unmodifiable(spares),
       heldBrakes: _heldBrakes(touched),
       counts: ContactSyncCounts(
         addToGoogle: count((l) => l.create?.side == ContactSide.google),

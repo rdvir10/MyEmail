@@ -3266,6 +3266,188 @@ void main() {
       });
     });
 
+    group('Needs a look: Likely matches', () {
+      final norm = ContactNormaliser(region: 'US');
+      SyncedContact who(String name, {String? mobile, String? title}) =>
+          SyncedContact({
+            ContactField.name: ContactName.of(
+              given: name.split(' ').first,
+              family: name.split(' ').skip(1).join(' '),
+            ),
+            ContactField.mobile: mobile,
+            ContactField.jobTitle: title,
+          });
+      ContactSyncLook look(
+        int id,
+        String name, {
+        bool spare = true,
+        int candidates = 1,
+        ContactSyncChoice? answer,
+      }) =>
+          ContactSyncLook(
+            id: id,
+            kind: ContactReviewKind.newContact,
+            title: name,
+            side: ContactSide.graph,
+            choices: const [
+              ContactSyncChoice.samePerson,
+              ContactSyncChoice.leaveOut,
+            ],
+            candidates: [
+              for (var i = 0; i < candidates; i++)
+                ContactSyncCandidate(id: 'c$id$i', title: name),
+            ],
+            matches: {
+              for (var i = 0; i < candidates; i++)
+                'c$id$i': ContactSyncMatch(
+                  spare: spare,
+                  match: ContactMatch.of(
+                    who(name, mobile: '202 555 0100', title: 'Buyer'),
+                    who(name, title: i == 0 ? null : 'Clerk'),
+                    norm,
+                  ),
+                ),
+            },
+            answer: answer,
+          );
+
+      Future<void> open(WidgetTester tester, List<ContactSyncLook> looks) async {
+        sync = FakeContactSync(status: synced(looks: looks));
+        engine = _Engine(sync, const [gmail, hadco]);
+        await pumpScreen(tester);
+        await tester.tap(find.text('Needs a look (${looks.length})'));
+        await tester.pumpAndSettle();
+      }
+
+      Future<void> tap(WidgetTester tester, String key) async {
+        final at = find.byKey(ValueKey(key));
+        await tester.ensureVisible(at);
+        await tester.pumpAndSettle();
+        await tester.tap(at);
+        await tester.pumpAndSettle();
+      }
+
+      bool ticked(WidgetTester tester, String key) => tester.any(
+            find.descendant(
+              of: find.byKey(ValueKey(key)),
+              matching: find.byIcon(Icons.check_box),
+            ),
+          );
+
+      testWidgets('the plain ones are ticked, the rest are not, and those '
+          'ticked are approved together', (tester) async {
+        final looks = [
+          look(1, 'Pat'),
+          look(2, 'Ann Cole'),
+          look(3, 'Bo Dale', candidates: 2),
+          look(4, 'Cy Eames', spare: false),
+        ];
+        await open(tester, looks);
+        expect(
+          find.text('4 new contacts may be someone you have'),
+          findsOneWidget,
+        );
+        await tap(tester, 'contact-sync-matches:open');
+        expect(ticked(tester, 'contact-sync-match:1:c10'), isFalse);
+        expect(ticked(tester, 'contact-sync-match:2:c20'), isTrue);
+        expect(ticked(tester, 'contact-sync-match:3:c30'), isFalse);
+        expect(ticked(tester, 'contact-sync-match:3:c31'), isFalse);
+        expect(ticked(tester, 'contact-sync-match:4:c40'), isTrue);
+        expect(
+          find.text('2 ticked: 1 to pair, 1 extra copy in Hadco to make one '
+              "with the contact already synced, and move to Outlook's "
+              'Deleted Items.'),
+          findsOneWidget,
+        );
+        expect(find.text('Only here: Job title Buyer'), findsWidgets);
+        expect(
+          find.text('Differs: Job title Buyer, there Clerk'),
+          findsOneWidget,
+        );
+        expect(sync.matched, isEmpty);
+
+        // One of two candidates: ticking the other moves the tick.
+        await tap(tester, 'contact-sync-match:3:c30');
+        await tap(tester, 'contact-sync-match:3:c31');
+        expect(ticked(tester, 'contact-sync-match:3:c30'), isFalse);
+        expect(ticked(tester, 'contact-sync-match:3:c31'), isTrue);
+        await tap(tester, 'contact-sync-match:2:c20');
+        expect(ticked(tester, 'contact-sync-match:2:c20'), isFalse);
+
+        await tap(tester, 'contact-sync-matches:now');
+        final asks = sync.matched.single;
+        expect({for (final e in asks.entries) e.key: e.value.candidateId}, {
+          3: 'c31',
+          4: 'c40',
+        });
+        expect(asks[4]!.version, looks[3].matchVersion('c40'));
+        expect(find.text('Needs a look'), findsOneWidget);
+      });
+
+      testWidgets('backed out of a backup, nothing is approved',
+          (tester) async {
+        await open(tester, [look(1, 'Ann Cole'), look(2, 'Bo Dale')]);
+        await tap(tester, 'contact-sync-matches:open');
+        sync.backupFailure = const ContactSyncRefused('No answer.');
+        await tap(tester, 'contact-sync-matches:backup');
+        expect(sync.matched, isEmpty);
+        expect(find.text('Likely matches'), findsOneWidget);
+      });
+
+      testWidgets('refused: said there, and the ticks stay', (tester) async {
+        await open(tester, [look(1, 'Ann Cole'), look(2, 'Bo Dale')]);
+        await tap(tester, 'contact-sync-matches:open');
+        sync.answerMatchesFailure = const ContactSyncRefused('Changed since.');
+        await tap(tester, 'contact-sync-matches:now');
+        expect(find.textContaining('Changed since.'), findsOneWidget);
+        expect(ticked(tester, 'contact-sync-match:1:c10'), isTrue);
+      });
+
+      testWidgets('some changed since: said how many were left',
+          (tester) async {
+        await open(tester, [look(1, 'Ann Cole'), look(2, 'Bo Dale')]);
+        sync.answerMatchesTakes = {1};
+        await tap(tester, 'contact-sync-matches:open');
+        await tap(tester, 'contact-sync-matches:now');
+        expect(
+          find.text('1 contact has changed since, and was left as it is. '
+              'Look again.'),
+          findsOneWidget,
+        );
+      });
+
+      testWidgets('a single one has no box, and its item says what Same '
+          'person does', (tester) async {
+        await open(tester, [look(1, 'Ann Cole')]);
+        expect(
+          find.byKey(const ValueKey('contact-sync-matches')),
+          findsNothing,
+        );
+        expect(
+          find.textContaining("this one goes to Outlook's Deleted Items"),
+          findsOneWidget,
+        );
+      });
+
+      testWidgets('those already answered are not on the list',
+          (tester) async {
+        await open(tester, [
+          look(1, 'Ann Cole', answer: ContactSyncChoice.leaveOut),
+          look(2, 'Bo Dale'),
+          look(3, 'Cy Eames'),
+        ]);
+        await tap(tester, 'contact-sync-matches:open');
+        expect(
+          find.byKey(const ValueKey('contact-sync-match:1')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const ValueKey('contact-sync-match:2')),
+          findsOneWidget,
+        );
+      });
+    });
+
     group('Needs a look: Merge', () {
       ContactSyncLook look(
         int id, {
