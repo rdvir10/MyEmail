@@ -2286,6 +2286,332 @@ void main() {
       );
     });
 
+    group('Merge', () {
+      /// Ann, paired by the first sync, with another mobile, company and
+      /// notes on each side.
+      Future<({String ann, String annH, ContactSyncLook look})> annDiffering({
+        String gCompany = 'Acme',
+        String hCompany = 'Bolt',
+      }) async {
+        final ann = h.google.seed({
+          ...person(
+            'Ann',
+            'Lee',
+            email: 'a@example.com',
+            mobile: '+1 202 555 0100',
+            company: gCompany,
+          ),
+          'biographies': [
+            {'value': 'Met at the fair', 'contentType': 'TEXT_PLAIN'},
+          ],
+        });
+        h.pass(const Duration(hours: 1));
+        final annH = h.graph.seed({
+          ...outlook(
+            'Ann',
+            'Lee',
+            email: 'a@example.com',
+            mobile: '+1 202 555 0111',
+            company: hCompany,
+          ),
+          'personalNotes': 'Prefers email',
+        });
+        h.pass(const Duration(hours: 1));
+        await h.firstSync();
+        final look = (await h.status()).needsALook.single;
+        expect(look.kind, ContactReviewKind.differing);
+        return (ann: ann, annH: annH, look: look);
+      }
+
+      ContactMergeAsk ask(
+        ContactSyncLook look, [
+        Map<ContactField, ContactPick> picks = const {},
+      ]) => ContactMergeAsk(
+        version: look.merge!.version,
+        picks: look.merge!.filled(picks),
+      );
+
+      Future<ContactSyncStatus> merge(
+        ContactSyncLook look, [
+        Map<ContactField, ContactPick> picks = const {},
+      ]) async {
+        expect(
+          await h.sync.mergeLooks({look.id: ask(look, picks)}),
+          {look.id},
+        );
+        await h.sync.syncNow();
+        return h.status();
+      }
+
+      List<String> phones(String name) => [
+        for (final p in h.google.person(name)!['phoneNumbers']! as List)
+          '${(p as Map)['type']} ${p['value']}',
+      ];
+
+      String? gNotes(String name) {
+        final b = h.google.person(name)!['biographies'];
+        return b is List && b.isNotEmpty
+            ? (b.first as Map)['value'] as String?
+            : null;
+      }
+
+      const notes = 'Met at the fair\n\nPrefers email\nAlso: Acme';
+
+      /// Ann merged by what is suggested: Hadco was edited last.
+      void expectMerged(String ann, String annH) {
+        final o = h.graph.contact(annH)!;
+        expect(o['companyName'], 'Bolt');
+        expect(o['mobilePhone'], '+1 202 555 0111');
+        expect(o['homePhones'], ['+1 202 555 0100']);
+        expect(o['personalNotes'], notes);
+        expect(companyOf(h.google.person(ann)), 'Bolt');
+        expect(
+          phones(ann),
+          unorderedEquals(['mobile +1 202 555 0111', 'home +1 202 555 0100']),
+        );
+        expect(gNotes(ann), notes);
+      }
+
+      test('both sides end up the same, with nothing of either lost, and '
+          'the next run changes nothing', () async {
+        final (:ann, :annH, :look) = await annDiffering();
+        expect(look.merge!.filled(const {}), {
+          ContactField.mobile: ContactPick.graph,
+          ContactField.company: ContactPick.graph,
+          ContactField.notes: ContactPick.both,
+        });
+        var status = await merge(look);
+        expect(status.halt, isNull);
+        expectMerged(ann, annH);
+        expect(status.needsALook, isEmpty);
+        expect((await h.pair()).held ?? '', isNot(contains('"merge"')));
+
+        h.requests.clear();
+        status = await h.later();
+        expect(h.contactWrites, isEmpty);
+        expect(status.needsALook, isEmpty);
+        expect(status.questions, isEmpty);
+      });
+
+      test('the picks Ron makes are what is written', () async {
+        final (:ann, :annH, :look) = await annDiffering();
+        await merge(look, {
+          ContactField.company: ContactPick.google,
+          ContactField.mobile: ContactPick.google,
+          ContactField.notes: ContactPick.graph,
+        });
+        expect(companyOf(h.graph.contact(annH)), 'Acme');
+        expect(mobileOf(h.graph.contact(annH)), '+1 202 555 0100');
+        expect(h.graph.contact(annH)!['homePhones'], ['+1 202 555 0111']);
+        expect(gNotes(ann), 'Prefers email\nAlso: Bolt');
+      });
+
+      test('the answer waits as any does, and an item answered, not as '
+          'shown or with a detail not picked is not merged', () async {
+        final (ann: _, :annH, :look) = await annDiffering();
+        final refused = throwsA(isA<ContactSyncRefused>());
+        await expectLater(
+          h.sync.mergeLooks({
+            look.id: ContactMergeAsk(version: 'old', picks: ask(look).picks),
+          }),
+          refused,
+        );
+        await expectLater(
+          h.sync.mergeLooks({
+            look.id: ContactMergeAsk(
+              version: look.merge!.version,
+              picks: const {},
+            ),
+          }),
+          refused,
+        );
+        h.before = (r) async => throw http.ClientException('offline');
+        await h.sync.mergeLooks({look.id: ask(look)});
+        expect(
+          (await h.status()).needsALook.single.answer,
+          ContactSyncChoice.merge,
+        );
+        await expectLater(h.sync.mergeLooks({look.id: ask(look)}), refused);
+        expect(companyOf(h.graph.contact(annH)), 'Bolt');
+      });
+
+      test('Gmail edited after it was approved: nothing of the merge is '
+          'written over the edit, and what differs is asked again', () async {
+        final (:ann, :annH, :look) = await annDiffering();
+        h.google.editFromGmail(ann, {
+          'organizations': [
+            {'name': 'Core'},
+          ],
+        });
+        var status = await merge(look);
+        expect(status.halt, isNull);
+        expect(companyOf(h.google.person(ann)), 'Core');
+        expect(gNotes(ann), 'Met at the fair');
+        expect(h.graph.contact(annH)!['personalNotes'], 'Prefers email');
+        final again = status.needsALook.firstWhere(
+          (l) => l.kind == ContactReviewKind.differing,
+        );
+        expect(again.answer, isNull);
+        expect(again.merge!.fields, [ContactField.mobile, ContactField.notes]);
+
+        status = await merge(again, {ContactField.mobile: ContactPick.graph});
+        expect(gNotes(ann), 'Met at the fair\n\nPrefers email');
+        expect(h.graph.contact(annH)!['homePhones'], ['+1 202 555 0100']);
+      });
+
+      test('Gmail edited between the two writes: its edit stands, and the '
+          'merge goes on where it still can', () async {
+        final (:ann, :annH, :look) = await annDiffering();
+        var edited = false;
+        h.after = (r) {
+          if (edited || r.method != 'PATCH' || !r.url.path.contains(annH)) {
+            return;
+          }
+          edited = true;
+          h.google.editFromGmail(ann, {
+            'nicknames': [
+              {'value': 'Annie'},
+            ],
+          });
+        };
+        final status = await merge(look);
+        expect(edited, isTrue);
+        expect(status.halt, isNull);
+        expectMerged(ann, annH);
+        await h.later();
+        expect(h.graph.contact(annH)!['nickName'], 'Annie');
+        expectMerged(ann, annH);
+      });
+
+      test('a run stopped between the two writes: the next carries it on, '
+          'once', () async {
+        final (:ann, :annH, :look) = await annDiffering();
+        h.before = (r) async {
+          if (r.url.host == 'people.googleapis.com' &&
+              r.url.path.contains('updateContact')) {
+            throw http.ClientException('lost');
+          }
+        };
+        var status = await merge(look);
+        expect(status.halt!.kind, ContactSyncHaltKind.failed);
+        expect(h.graph.contact(annH)!['companyName'], 'Bolt');
+        expect(h.graph.contact(annH)!['personalNotes'], notes);
+        expect(gNotes(ann), 'Met at the fair');
+        h.before = null;
+        status = await h.later(after: const Duration(minutes: 6));
+        expect(status.halt, isNull);
+        expectMerged(ann, annH);
+        expect(status.needsALook, isEmpty);
+      });
+
+      test('Outlook refusing the joined notes: nothing is written, and the '
+          'item comes back beside the refusal', () async {
+        final (:ann, :annH, :look) = await annDiffering();
+        h.graph.refuse = (c) => '${c['personalNotes']}'.length > 30;
+        var status = await merge(look);
+        expect(gNotes(ann), 'Met at the fair');
+        expect(h.graph.contact(annH)!['personalNotes'], 'Prefers email');
+        expect(
+          status.needsALook.map((l) => l.kind),
+          [ContactReviewKind.differing, ContactReviewKind.refused],
+        );
+        final back = status.needsALook.first;
+        expect(back.answer, isNull);
+        expect(back.merge!.version, look.merge!.version);
+        // Shorter, with Hadco's alone: taken, and the refusal is over.
+        status = await merge(back, {ContactField.notes: ContactPick.graph});
+        expect(status.needsALook, isEmpty);
+        expect(companyOf(h.google.person(ann)), 'Bolt');
+      });
+
+      test('Google refusing its half: asked again, and then finished',
+          () async {
+        final (:ann, :annH, :look) = await annDiffering();
+        h.google.refuse = (p) => '${p['biographies']}'.contains('Also');
+        var status = await merge(look);
+        expect(h.graph.contact(annH)!['personalNotes'], notes);
+        expect(gNotes(ann), 'Met at the fair');
+        final back = status.needsALook.firstWhere(
+          (l) => l.kind == ContactReviewKind.differing,
+        );
+        h.google.refuse = null;
+        status = await merge(back);
+        expect(status.needsALook, isEmpty);
+        expectMerged(ann, annH);
+      });
+
+      test('several at once, and one listed since is not among them',
+          () async {
+        final (:ann, :annH, :look) = await annDiffering();
+        h.google.seed(person('Bob', 'Ray', email: 'b@x.com', company: 'GB'));
+        h.pass(const Duration(hours: 1));
+        final bobH = h.graph.seed(
+          outlook('Bob', 'Ray', email: 'b@x.com', company: 'HB'),
+        );
+        final status = await h.later();
+        final bob = status.needsALook.firstWhere((l) => l.title == 'Bob Ray');
+        expect(
+          await h.sync.mergeLooks({
+            for (final l in [look, bob]) l.id: ask(l),
+            99: ask(bob),
+          }),
+          {look.id, bob.id},
+        );
+        await h.sync.syncNow();
+        expectMerged(ann, annH);
+        expect(h.graph.contact(bobH)!['personalNotes'], 'Also: GB');
+      });
+
+      test('an item listed before Merge learns once when each contact was '
+          'edited, and only from before it was listed', () async {
+        final (:ann, :annH, :look) = await annDiffering();
+        final pairId = (await h.pair()).pairId;
+        Future<ContactReview> stored() async =>
+            (await h.store.reviews(pairId)).single;
+        Future<void> forget() async {
+          final r = await stored();
+          final data = jsonDecode(r.data) as Map<String, Object?>;
+          await h.store.saveReview(
+            r.copyWith(data: jsonEncode({...data}..remove('edited'))),
+          );
+        }
+
+        await forget();
+        expect(
+          (await h.status()).needsALook.single.merge!
+              .suggested(ContactField.company),
+          isNull,
+          reason: 'not known yet: Ron chooses',
+        );
+        h.requests.clear();
+        var status = await h.later();
+        expect(
+          status.needsALook.single.merge!.suggested(ContactField.company),
+          ContactPick.graph,
+        );
+        expect(h.requests.where((r) => Harness.readsContact(r, annH)),
+            hasLength(1));
+        h.requests.clear();
+        await h.later();
+        expect(h.requests.where((r) => Harness.readsContact(r, annH)), isEmpty);
+
+        // Edited since: perhaps the sync's own write, so not gone by.
+        h.google.editFromGmail(ann, {
+          'nicknames': [
+            {'value': 'Annie'},
+          ],
+        });
+        await h.later();
+        await forget();
+        status = await h.later();
+        expect(
+          status.needsALook.single.merge!.suggested(ContactField.company),
+          isNull,
+        );
+        expect(status.needsALook.single.id, look.id);
+      });
+    });
+
     group('an answer whose write is refused', () {
       const long = 'Met at the fair, and again at the trade show in May';
       const hadcos = 'Prefers email after 5';

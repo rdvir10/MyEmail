@@ -3,10 +3,13 @@ import 'dart:convert';
 import 'package:cryptography/dart.dart' show DartSha256;
 import 'package:flutter/foundation.dart' show immutable;
 
+import '../../domain/contact_merge.dart';
 import '../../domain/error_report.dart';
 import '../../domain/synced_contact.dart' show ContactField, ContactSide;
 import 'contact_sync_planner.dart' show ContactReviewKind, ContactReviewReason;
 
+export '../../domain/contact_merge.dart'
+    show ContactKept, ContactMerge, ContactMergeDraft, ContactPick;
 export '../../domain/synced_contact.dart' show ContactField, ContactSide;
 export 'contact_sync_planner.dart' show ContactReviewKind, ContactReviewReason;
 
@@ -161,6 +164,16 @@ abstract interface class ContactSyncService {
     Map<int, String> looks,
   );
 
+  /// Merge each of [looks], by [ContactSyncLook.id], with the picks Ron
+  /// approved for it, all saved in one step and queued for a run that
+  /// starts at once. Only those still listed, with no answer yet, and as
+  /// they were shown ([ContactMergeDraft.version]) are merged, and none
+  /// with a detail not picked. The ids of those it took. Throws
+  /// [ContactSyncRefused] when there were none, for the screen to read the
+  /// status again. The run writes a merge only while both contacts are as
+  /// Ron saw them, and lists the item again when they are not.
+  Future<Set<int>> mergeLooks(Map<int, ContactMergeAsk> looks);
+
   /// Restore a contact from Recently deleted ([ContactSyncDeleted.id]),
   /// queued for a run that starts at once.
   Future<void> restore(int deletedId);
@@ -275,6 +288,10 @@ class NoContactSync implements ContactSyncService {
     ContactSyncChoice choice,
     Map<int, String> looks,
   ) async =>
+      const {};
+
+  @override
+  Future<Set<int>> mergeLooks(Map<int, ContactMergeAsk> looks) async =>
       const {};
 
   @override
@@ -657,6 +674,10 @@ enum ContactSyncChoice {
   useGraph,
   leaveAsTheyAre,
 
+  /// Both made one, by [ContactSyncService.mergeLooks]: never among
+  /// [ContactSyncLook.choices], offered where [ContactSyncLook.merge] is.
+  merge,
+
   // A clash: the value that lost, or the newer one kept.
   useOther,
   keepNewer,
@@ -824,6 +845,7 @@ class ContactSyncLook {
     this.losing,
     this.losingSide,
     this.choices = const [],
+    this.merge,
     this.answer,
     this.createdAt,
   });
@@ -857,6 +879,11 @@ class ContactSyncLook {
   /// The buttons to offer, in order.
   final List<ContactSyncChoice> choices;
 
+  /// For differing details: the two contacts, to be merged. Null where
+  /// they cannot be: nothing listed differs any more, or the pair is not
+  /// one the sync writes to now.
+  final ContactMergeDraft? merge;
+
   /// The answer queued, waiting for a run.
   final ContactSyncChoice? answer;
   final DateTime? createdAt;
@@ -882,6 +909,16 @@ class ContactSyncLook {
       for (final b in hash.bytes.take(8)) b.toRadixString(16).padLeft(2, '0'),
     ].join();
   }
+}
+
+/// One item to merge ([ContactSyncService.mergeLooks]): the draft's
+/// version as shown, and a pick for each of its details.
+@immutable
+class ContactMergeAsk {
+  const ContactMergeAsk({required this.version, required this.picks});
+
+  final String version;
+  final Map<ContactField, ContactPick> picks;
 }
 
 @immutable

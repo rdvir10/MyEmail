@@ -14,6 +14,7 @@ import 'package:myemail/data/ui_state_store.dart';
 import 'package:myemail/domain/account.dart';
 import 'package:myemail/domain/display_settings.dart';
 import 'package:myemail/domain/draft.dart';
+import 'package:myemail/domain/synced_contact.dart';
 import 'package:myemail/state/backup_providers.dart';
 import 'package:myemail/state/contact_providers.dart';
 import 'package:myemail/state/providers.dart';
@@ -3262,6 +3263,230 @@ void main() {
           find.text('One answer for these and 4 more in the list.'),
           findsOneWidget,
         );
+      });
+    });
+
+    group('Needs a look: Merge', () {
+      ContactSyncLook look(
+        int id, {
+        String google = 'Buyer',
+        String graph = 'Head buyer',
+        String? notes,
+        ContactSyncChoice? answer,
+      }) {
+        SyncedContact side(String title, String? notes) => SyncedContact({
+              ContactField.jobTitle: title,
+              ContactField.notes: notes == null ? null : ContactNotes(notes),
+            });
+        const fields = [ContactField.jobTitle, ContactField.notes];
+        return ContactSyncLook(
+          id: id,
+          kind: ContactReviewKind.differing,
+          title: 'Person $id',
+          fields: fields,
+          choices: const [
+            ContactSyncChoice.useGoogle,
+            ContactSyncChoice.useGraph,
+            ContactSyncChoice.leaveAsTheyAre,
+          ],
+          merge: ContactMergeDraft.of(
+            google: side(google, notes == null ? null : 'Likes golf'),
+            graph: side(graph, notes),
+            differing: fields,
+            normaliser: ContactNormaliser(region: 'US'),
+          ),
+          answer: answer,
+        );
+      }
+
+      Future<void> open(WidgetTester tester, List<ContactSyncLook> looks) async {
+        sync = FakeContactSync(status: synced(looks: looks));
+        engine = _Engine(sync, const [gmail, hadco]);
+        await pumpScreen(tester);
+        await tester.tap(find.text('Needs a look (${looks.length})'));
+        await tester.pumpAndSettle();
+      }
+
+      Future<void> tap(WidgetTester tester, String key) async {
+        await tester.tap(button(key));
+        await tester.pumpAndSettle();
+      }
+
+      bool picked(WidgetTester tester, String key) => tester.any(
+            find.descendant(
+              of: button(key),
+              matching: find.byIcon(Icons.radio_button_checked),
+            ),
+          );
+
+      testWidgets('the fuller value is marked, and Merge sends the picks',
+          (tester) async {
+        await open(tester, [look(1, notes: 'Two dogs')]);
+        expect(picked(tester, 'contact-sync-pick:1:jobTitle:graph'), isTrue);
+        expect(picked(tester, 'contact-sync-pick:1:jobTitle:google'), isFalse);
+        expect(picked(tester, 'contact-sync-pick:1:notes:both'), isTrue);
+        expect(find.textContaining('Kept too'), findsNothing);
+
+        // The other one: the value left is kept, and it says where.
+        await tap(tester, 'contact-sync-pick:1:jobTitle:google');
+        expect(picked(tester, 'contact-sync-pick:1:jobTitle:graph'), isFalse);
+        expect(
+          find.text('Kept too: Head buyer (in the notes)'),
+          findsOneWidget,
+        );
+        await tap(tester, 'contact-sync-pick:1:notes:graph');
+        expect(
+          find.text("Gmail's notes are replaced with Hadco's."),
+          findsOneWidget,
+        );
+        await tap(tester, 'contact-sync-look:1:merge');
+        final ask = sync.merges.single[1]!;
+        expect(ask.version, look(1, notes: 'Two dogs').merge!.version);
+        expect(ask.picks, {
+          ContactField.jobTitle: ContactPick.google,
+          ContactField.notes: ContactPick.graph,
+        });
+
+        // Taken: said, the picks as they were, and nothing left to tap.
+        sync.set(synced(looks: const []));
+        await tester.pumpAndSettle();
+        expect(
+          find.text('You chose Merge: done. No longer needs a look.'),
+          findsOneWidget,
+        );
+        await tap(tester, 'contact-sync-pick:1:jobTitle:graph');
+        expect(picked(tester, 'contact-sync-pick:1:jobTitle:google'), isTrue);
+      });
+
+      testWidgets('neither fuller: nothing is marked, and Merge waits for '
+          'the choice', (tester) async {
+        await open(tester, [look(1, graph: 'Clerk')]);
+        expect(enabled(tester, 'contact-sync-look:1:merge'), isFalse);
+        expect(
+          find.text('To merge, tap the value to go by for: Job title.'),
+          findsOneWidget,
+        );
+        await tap(tester, 'contact-sync-pick:1:jobTitle:graph');
+        expect(enabled(tester, 'contact-sync-look:1:merge'), isTrue);
+        // Picked on two contacts since changed: picked again.
+        sync.set(synced(looks: [look(1, graph: 'Driver')]));
+        await tester.pumpAndSettle();
+        expect(enabled(tester, 'contact-sync-look:1:merge'), isFalse);
+      });
+
+      testWidgets('one side whole is still a tap away, and marks nothing as '
+          'merged', (tester) async {
+        await open(tester, [look(1)]);
+        await tap(tester, 'contact-sync-look:1:useGoogle');
+        expect(sync.lookAnswers.single.choice, ContactSyncChoice.useGoogle);
+        sync.set(
+          synced(looks: [look(1, answer: ContactSyncChoice.useGoogle)]),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byIcon(Icons.radio_button_checked), findsNothing);
+      });
+
+      testWidgets('refused, the contacts changed since: said, and read again',
+          (tester) async {
+        await open(tester, [look(1)]);
+        sync.mergeLooksFailure = const ContactSyncRefused('Changed since.');
+        final reads = sync.statusReads;
+        await tap(tester, 'contact-sync-look:1:merge');
+        expect(find.text('Changed since.'), findsOneWidget);
+        expect(sync.statusReads, greaterThan(reads));
+        expect(find.textContaining('You chose'), findsNothing);
+      });
+
+      testWidgets('Merge all shows what each becomes and whom it passes '
+          'over, saves both backup files, then merges', (tester) async {
+        const files2 = [
+          ContactSyncBackupFile(
+            side: ContactSide.google,
+            fileName: 'g.vcf',
+            mimeType: 'text/vcard',
+            contents: 'g',
+            count: 1,
+          ),
+          ContactSyncBackupFile(
+            side: ContactSide.graph,
+            fileName: 'h.csv',
+            mimeType: 'text/csv',
+            contents: 'h',
+            count: 1,
+          ),
+        ];
+        await open(tester, [
+          look(1),
+          look(2, google: 'Clerk', graph: 'Buyer'),
+          look(3, google: 'Clerk', graph: 'Buyer'),
+        ]);
+        sync.backupFiles = files2;
+        await tap(tester, 'contact-sync-pick:2:jobTitle:graph');
+        await tap(tester, 'contact-sync-all:merge');
+        expect(sync.merges, isEmpty, reason: 'nothing before he says so');
+        Finder within(int id, String text) => find.descendant(
+              of: button('contact-sync-merge-all:$id'),
+              matching: find.text(text),
+            );
+        expect(within(1, 'Head buyer'), findsOneWidget);
+        expect(within(2, 'Buyer'), findsOneWidget);
+        expect(within(2, 'Also: Clerk'), findsOneWidget);
+        expect(find.text('Passed over (1)'), findsOneWidget);
+        expect(find.textContaining('Person 3. Each has'), findsOneWidget);
+
+        // One file backed out of: nothing is merged.
+        files.answers.addAll([true, false]);
+        await tap(tester, 'contact-sync-merge-all:backup');
+        expect(
+          find.text('A backup file was not saved, so nothing is merged.'),
+          findsOneWidget,
+        );
+        expect(sync.merges, isEmpty);
+
+        files.answers.addAll([true, true]);
+        await tap(tester, 'contact-sync-merge-all:backup');
+        expect(sync.merges.single.keys, {1, 2});
+        expect(sync.merges.single[2]!.picks, {
+          ContactField.jobTitle: ContactPick.graph,
+        });
+        expect(find.text('Needs a look'), findsOneWidget, reason: 'back');
+        sync.set(synced(looks: [
+          look(3, google: 'Clerk', graph: 'Buyer'),
+        ]));
+        await tester.pumpAndSettle();
+        expect(
+          find.text('You chose Merge: done. No longer needs a look.'),
+          findsNWidgets(2),
+        );
+      });
+
+      testWidgets('Merge all without a backup; and gone back from, nothing',
+          (tester) async {
+        await open(tester, [look(1), look(2)]);
+        await tap(tester, 'contact-sync-all:merge');
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+        expect(sync.merges, isEmpty);
+        await tap(tester, 'contact-sync-all:merge');
+        await tap(tester, 'contact-sync-merge-all:now');
+        expect(sync.merges.single.keys, {1, 2});
+        expect(sync.count('backup'), 0);
+      });
+
+      testWidgets('fits a phone at large text', (tester) async {
+        tester.platformDispatcher.textScaleFactorTestValue = 1.6;
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        sync = FakeContactSync(status: synced(looks: [
+          look(1, graph: 'Clerk to the head buyer of the whole company'),
+          look(2, notes: 'A long note about the person and the two dogs'),
+        ]));
+        engine = _Engine(sync, const [gmail, hadco]);
+        await pumpScreen(tester, size: const Size(360, 6000));
+        await tester.tap(find.text('Needs a look (2)'));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        await tap(tester, 'contact-sync-all:merge');
+        expect(tester.takeException(), isNull);
       });
     });
 

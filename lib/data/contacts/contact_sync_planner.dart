@@ -2,6 +2,7 @@ import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart' show immutable;
 
 import '../../domain/contact_sync_types.dart';
+import '../../domain/contact_merge.dart';
 import '../../domain/synced_contact.dart';
 import 'contact_mapping.dart';
 
@@ -208,6 +209,10 @@ enum ContactAnswerKind {
   /// A clash's losing value, [ContactAnswer.value], written to both sides.
   useValue,
 
+  /// Differing details: each side made what [ContactAnswer.merge] says,
+  /// while both are as they were when Ron approved it.
+  merge,
+
   /// A kept contact copied back to the side it went from.
   copyBack,
 
@@ -245,6 +250,7 @@ class ContactAnswer {
     this.graphId,
     this.fields = const {},
     this.value,
+    this.merge,
     this.side,
     this.held,
   });
@@ -257,6 +263,9 @@ class ContactAnswer {
   /// For [ContactAnswerKind.useValue]: the losing value, in
   /// [SyncedContact.toJson]'s form.
   final Map<String, Object?>? value;
+
+  /// For [ContactAnswerKind.merge].
+  final ContactMerge? merge;
   final ContactSide? side;
 
   /// For a brake's answer (Delete them, Don't delete them, Apply them,
@@ -839,6 +848,7 @@ class ContactPairSettings {
     this.copyBack = false,
     this.useSide = const {},
     this.useValues,
+    this.merge,
     this.googleKeeps = const {},
   });
 
@@ -865,6 +875,9 @@ class ContactPairSettings {
   /// Ron's Use this one.
   final SyncedContact? useValues;
 
+  /// The Merge Ron approved.
+  final ContactMerge? merge;
+
   /// Details Gmail holds that the sync cannot read ([googleUnreadFields]),
   /// left as they are: known only from a Person read this run.
   final Set<ContactField> googleKeeps;
@@ -884,6 +897,7 @@ class ContactPairSettings {
     copyBack: copyBack,
     useSide: useSide,
     useValues: useValues,
+    merge: merge,
     googleKeeps: googleKeeps,
   );
 
@@ -904,6 +918,7 @@ class ContactPairSettings {
     copyBack: copyBack,
     useSide: useSide,
     useValues: useValues,
+    merge: merge,
     googleKeeps: googleKeeps ?? this.googleKeeps,
   );
 }
@@ -996,6 +1011,8 @@ class ContactReviewItem {
     this.losing,
     this.losingSide,
     this.goneSide,
+    this.googleEditedAt,
+    this.graphEditedAt,
     this.title = '',
     this.candidateTitles = const [],
   });
@@ -1030,6 +1047,12 @@ class ContactReviewItem {
   /// For a kept contact: the side it went from.
   final ContactSide? goneSide;
 
+  /// For differing details: when each contact was last edited by a person,
+  /// which Merge goes by where neither value is the fuller; null where the
+  /// last edit may be the sync's own write.
+  final DateTime? googleEditedAt;
+  final DateTime? graphEditedAt;
+
   final String title;
   final List<String> candidateTitles;
 
@@ -1048,9 +1071,18 @@ class ContactReviewItem {
     'losing': ?losing?.toJson(),
     'losingSide': ?losingSide?.name,
     'goneSide': ?goneSide?.name,
+    // There even when neither is known: they have been looked for.
+    if (kind == ContactReviewKind.differing)
+      'edited': editsToJson(googleEditedAt, graphEditedAt),
     'title': title,
     if (candidateTitles.isNotEmpty) 'candidateTitles': candidateTitles,
   };
+
+  static Map<String, Object?> editsToJson(DateTime? google, DateTime? graph) =>
+      {
+        'google': ?google?.toUtc().toIso8601String(),
+        'graph': ?graph?.toUtc().toIso8601String(),
+      };
 }
 
 enum ContactBrakeKind { deletions, changes }
@@ -1605,6 +1637,7 @@ ContactChecks contactsToRead({
       case ContactAnswerKind.useGoogle ||
           ContactAnswerKind.useGraph ||
           ContactAnswerKind.useValue ||
+          ContactAnswerKind.merge ||
           ContactAnswerKind.retry:
         if (g != null) google.add(g);
         if (h != null) graph.add(h);
@@ -1758,7 +1791,10 @@ class ContactPairPlan {
 /// [copyBack] is the change brake's Copy them back: a detail removed or
 /// replaced on one side is written back from the other. [useSide] writes
 /// each named detail from that side to the other, and [useValues] writes
-/// its details to both: Ron's answers.
+/// its details to both: Ron's answers. So is [merge], which makes each
+/// side what Ron approved, or does nothing at all when either contact has
+/// changed since ([ContactMerge.standsOn]): the usual rules then apply,
+/// and what still differs of what he chose is listed again.
 ///
 /// [googleKeeps] are details Gmail holds in a form the sync cannot read
 /// ([googleUnreadFields], a birthday as text alone), read as none: left
@@ -1778,6 +1814,7 @@ ContactPairPlan planPairedContact({
   bool copyBack = false,
   Map<ContactField, ContactSide> useSide = const {},
   SyncedContact? useValues,
+  ContactMerge? merge,
   Set<ContactField> googleKeeps = const {},
 }) {
   final norm = normaliser;
@@ -1817,6 +1854,9 @@ ContactPairPlan planPairedContact({
     gTarget = gTarget.withValue(f, v);
   }
 
+  final merging =
+      merge != null && merge.standsOn(googleNow, graphNow, norm) ? merge : null;
+
   for (final f in ContactField.values) {
     // The values compared and copied; for the name, only a name (see
     // SyncedContact.copyableName). The bases keep the raw values.
@@ -1825,6 +1865,16 @@ ContactPairPlan planPairedContact({
 
     if (googleKeeps.contains(f)) {
       adopt(f);
+      continue;
+    }
+    if (merging != null && merging.fields.contains(f)) {
+      final g = merging.google[f];
+      final h = merging.graph[f];
+      final gMoves = !norm.equivalent(f, g, googleNow[f]) && canTravel(f, g);
+      final hMoves = !norm.equivalent(f, h, graphNow[f]) && canTravel(f, h);
+      if (gMoves) writeGoogle(f, g);
+      if (hMoves) writeGraph(f, h);
+      if (!gMoves && !hMoves) adopt(f);
       continue;
     }
     if (useValues != null && useValues.values.containsKey(f)) {
@@ -2007,6 +2057,17 @@ ContactPairPlan planPairedContact({
     removes = true;
   }
 
+  if (merge != null && merging == null) {
+    // Not carried out: what Ron was asked about, where it differs still,
+    // is asked about again, as it is now.
+    for (final f in merge.differing) {
+      final g = _copied(gTarget, f);
+      final h = _copied(hTarget, f);
+      if (g == null || h == null || norm.same(f, g, h)) continue;
+      if (!differing.contains(f)) differing.add(f);
+    }
+  }
+
   return ContactPairPlan(
     toGoogle: toGoogle,
     toGraph: toGraph,
@@ -2069,9 +2130,16 @@ _comparePair({
     copyBack: s.copyBack,
     useSide: s.useSide,
     useValues: s.useValues,
+    merge: s.merge,
     googleKeeps: s.googleKeeps,
   );
   final title = googleNow.title.isNotEmpty ? googleNow.title : graphNow.title;
+  // An edit is known to be a person's, not the sync's own write, on a pair
+  // just made, and on a side that is not as the sync left it.
+  final googleEdited =
+      s.newPair || (s.googleBase != null && googleNow != s.googleBase);
+  final graphEdited =
+      s.newPair || (s.graphBase != null && graphNow != s.graphBase);
   return (
     pair: pair,
     plan: ContactLinkPlan(
@@ -2108,6 +2176,8 @@ _comparePair({
             SyncedContact.empty,
             ContactField.values.whereNot(pair.differing.contains),
           ),
+          googleEditedAt: googleEdited ? s.googleUpdatedAt : null,
+          graphEditedAt: graphEdited ? s.graphUpdatedAt : null,
           title: title,
         ),
       for (final clash in pair.clashes)
@@ -2974,7 +3044,8 @@ class _Planner {
         return any ? applied : dropped;
       case ContactAnswerKind.useGoogle ||
           ContactAnswerKind.useGraph ||
-          ContactAnswerKind.useValue:
+          ContactAnswerKind.useValue ||
+          ContactAnswerKind.merge:
         final row = g != null ? googleRow[g] : graphRow[h];
         if (row == null || row.done) return dropped;
         final bothIds = row.googleName != null && row.graphId != null;
@@ -3007,6 +3078,11 @@ class _Planner {
             ])
             case final ContactAnswerOutcome o) {
           return o;
+        }
+        if (answer.kind == ContactAnswerKind.merge) {
+          if (answer.merge == null) return dropped;
+          _pairSync(row, fromAnswer: true, merge: answer.merge);
+          return applied;
         }
         if (answer.kind == ContactAnswerKind.useValue) {
           _pairSync(
@@ -3611,6 +3687,7 @@ class _Planner {
     bool copyBack = false,
     Map<ContactField, ContactSide> useSide = const {},
     SyncedContact? useValues,
+    ContactMerge? merge,
   }) {
     row.done = true;
     final g = row.googleName!;
@@ -3639,6 +3716,7 @@ class _Planner {
         copyBack: copyBack,
         useSide: useSide,
         useValues: useValues,
+        merge: merge,
         googleKeeps: _googleKeeps(g),
       ),
       linkId: row.id,

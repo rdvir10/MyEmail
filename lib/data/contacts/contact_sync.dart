@@ -439,6 +439,7 @@ class ContactSync implements ContactSyncService {
     final last = _LastResult.parse(pair.lastResult);
     final reviews = await store.reviews(pair.pairId);
     final bin = await store.bin(pair.pairId);
+    final merges = await _draftsFor(pair, reviews);
     return ContactSyncStatus(
       googleAccountId: pair.googleAccountId,
       graphAccountId: pair.graphAccountId,
@@ -456,7 +457,7 @@ class ContactSync implements ContactSyncService {
       ],
       needsALook: [
         for (final r in reviews)
-          ?_Look.of(r),
+          ?_Look.of(r, merge: merges[r.reviewId]),
       ],
       recentlyDeleted: [
         for (final b in bin)
@@ -483,6 +484,107 @@ class ContactSync implements ContactSyncService {
       ],
       copies: held.copies.shown(),
     );
+  }
+
+  /// The last drafts made, each with the item's data it was made from.
+  final _drafts = <int, ({String data, ContactMergeDraft? draft})>{};
+
+  /// What Merge would start from, for each of [reviews] whose details
+  /// differ. While a run goes the status is read up to four times a second:
+  /// the drafts made before it do then, and an answer on one the run has
+  /// overtaken is refused ([mergeLooks]).
+  Future<Map<int?, ContactMergeDraft>> _draftsFor(
+    ContactPair pair,
+    List<ContactReview> reviews,
+  ) async {
+    final differing = [
+      for (final r in reviews)
+        if (r.reviewId != null && r.kind == ContactReviewKind.differing.name) r,
+    ];
+    final ids = {for (final r in differing) r.reviewId};
+    _drafts.removeWhere((id, _) => !ids.contains(id));
+    if (differing.isEmpty) return const {};
+    final norm = ContactNormaliser(region: pair.phoneRegion ?? _regionNow());
+    for (final r in differing) {
+      if (_progress != null && _drafts[r.reviewId]?.data == r.data) continue;
+      _drafts[r.reviewId!] = (data: r.data, draft: await _draftOf(r, norm));
+    }
+    return {
+      for (final MapEntry(key: id, value: d) in _drafts.entries) id: ?d.draft,
+    };
+  }
+
+  /// [r]'s two contacts as last synced, to be merged. Null when its row is
+  /// no pair a run would write to: neither paired nor held as refused.
+  Future<ContactMergeDraft?> _draftOf(
+    ContactReview r,
+    ContactNormaliser norm,
+  ) async {
+    final name = r.googleName;
+    if (name == null || r.graphId == null) return null;
+    final link = await store.linkFor(r.pairId, ContactSide.google, name);
+    if (link == null ||
+        link.graphId != r.graphId ||
+        !(link.isPaired || link.reason == ContactHeldReason.refused)) {
+      return null;
+    }
+    final data = _Look.dataOf(r);
+    final edited = data['edited'];
+    DateTime? at(String side) => edited is Map && edited[side] is String
+        ? DateTime.tryParse(edited[side] as String)
+        : null;
+    return ContactMergeDraft.of(
+      google: SyncedContact.fromJson(_Run._decode(link.googleBase)),
+      graph: SyncedContact.fromJson(_Run._decode(link.graphBase)),
+      differing: _Look.fieldsOf(data),
+      normaliser: norm,
+      googleEditedAt: at('google'),
+      graphEditedAt: at('graph'),
+    );
+  }
+
+  @override
+  Future<Set<int>> mergeLooks(Map<int, ContactMergeAsk> looks) async {
+    final pair = await _attachedPair();
+    if (pair == null) return const {};
+    final norm = ContactNormaliser(region: pair.phoneRegion ?? _regionNow());
+    final taken = await store.transaction(() async {
+      final taken = <int>{};
+      for (final r in await store.reviews(pair.pairId)) {
+        final id = r.reviewId;
+        final ask = looks[id];
+        if (id == null ||
+            ask == null ||
+            r.isAnswered ||
+            r.kind != ContactReviewKind.differing.name) {
+          continue;
+        }
+        final draft = await _draftOf(r, norm);
+        if (draft == null || draft.version != ask.version) continue;
+        final merge = draft.merge(ask.picks);
+        if (merge == null) continue;
+        await store.answerReview(
+          id,
+          jsonEncode({
+            'kind': ContactAnswerKind.merge.name,
+            'googleName': r.googleName,
+            'graphId': r.graphId,
+            'merge': merge.toJson(),
+          }),
+        );
+        taken.add(id);
+      }
+      if (taken.isEmpty) {
+        throw const ContactSyncRefused(
+          'Those contacts have changed since they were shown. Look at them '
+          'again.',
+        );
+      }
+      return taken;
+    });
+    _changed();
+    unawaited(_go(again: true));
+    return taken;
   }
 
   /// The one-line message: the last stop, or questions raised, since the
@@ -858,7 +960,8 @@ class ContactSync implements ContactSyncService {
           ContactSyncChoice.applyThem ||
           ContactSyncChoice.copyThemBack ||
           ContactSyncChoice.carryOn ||
-          ContactSyncChoice.keepWaiting:
+          ContactSyncChoice.keepWaiting ||
+          ContactSyncChoice.merge:
         throw ArgumentError.value(choice, 'choice', 'a question\'s answer');
     }
     await store.answerReview(lookId, jsonEncode(queued));
@@ -1544,6 +1647,11 @@ class _Run {
       if (l.googleName case final name?) heldGoogle.add(name);
       if (l.graphId case final id?) heldGraph.add(id);
     }
+    // The pairs whose edit times are not known yet, once ([_editTimes]).
+    for (final r in _timesWanted) {
+      toRead.google.add(r.googleName!);
+      toRead.graph.add(r.graphId!);
+    }
     bool unreadGoogle(String name) =>
         !googleRead.containsKey(name) && !googleGone.contains(name);
     bool unreadGraph(String id) =>
@@ -1594,6 +1702,37 @@ class _Run {
         );
       }
     }
+  }
+
+  /// The items listed before 3.28.0, which kept no edit times for Merge to
+  /// go by.
+  late final _timesWanted = [
+    for (final r in reviews)
+      if (!preview &&
+          r.kind == ContactReviewKind.differing.name &&
+          r.googleName != null &&
+          r.graphId != null &&
+          !_Look.dataOf(r).containsKey('edited'))
+        r,
+  ];
+
+  /// [r]'s data with when each of its contacts was last edited, as this
+  /// run read them. Only an edit from well before the item was listed is a
+  /// person's for certain: the sync's own writes to a pair come after it,
+  /// and the servers' clocks and this device's differ.
+  Map<String, Object?> _editTimes(ContactReview r) {
+    final person = googleRead[googleReKeys[r.googleName] ?? r.googleName];
+    final contact = graphRead[r.graphId];
+    final before = r.createdAt?.subtract(const Duration(minutes: 10));
+    DateTime? own(DateTime? at) =>
+        at != null && before != null && at.isBefore(before) ? at : null;
+    return {
+      ..._Look.dataOf(r),
+      'edited': ContactReviewItem.editsToJson(
+        own(person == null ? null : GoogleContact.fromPerson(person).updatedAt),
+        own(contact == null ? null : GraphContact.fromJson(contact).updatedAt),
+      ),
+    };
   }
 
   String? _tagOf(Map<String, Object?> c) {
@@ -2013,6 +2152,8 @@ class _Run {
     if (kind == null) return null;
     final fields = json['fields'];
     final value = json['value'];
+    final merge = ContactMerge.fromJson(json['merge']);
+    if (kind == ContactAnswerKind.merge && merge == null) return null;
     return ContactAnswer(
       kind,
       googleName: json['googleName'] as String?,
@@ -2023,6 +2164,7 @@ class _Run {
             if (f is String) ?ContactField.byName(f),
       },
       value: value is Map ? value.cast<String, Object?>() : null,
+      merge: merge,
     );
   }
 
@@ -2308,6 +2450,19 @@ class _Run {
       }
 
       await store.dropReviews(dropReviews);
+      for (final r in _timesWanted) {
+        if (dropReviews.contains(r.reviewId)) continue;
+        // With no id: any answer queued meanwhile stays.
+        await store.saveReview(
+          ContactReview(
+            pairId: pairId,
+            kind: r.kind,
+            googleName: r.googleName,
+            graphId: r.graphId,
+            data: jsonEncode(_editTimes(r)),
+          ),
+        );
+      }
       // Kept with their ids where the re-key below reaches them.
       await store.updatePair(pairId, (p) {
         final h = _Held.parse(p.held);
@@ -3010,9 +3165,14 @@ class _Run {
     await store.transaction(() async {
       await store.deleteLinks(p.alsoRemove);
       await store.saveLink(_linkOf(held, googleWritten: gAnswer != null));
-      // An answer one side took is partly carried out: not asked again.
+      // An answer one side took is partly carried out: not asked again. A
+      // Merge is: it writes to both, and what only the side refusing it
+      // was to take would be left as it is, with nothing listed.
       final answers = await _carriedOut(planned);
-      if (!wrote) await _askAgain(answers);
+      await _askAgain([
+        for (final a in answers)
+          if (!wrote || a['kind'] == ContactAnswerKind.merge.name) a,
+      ]);
       await _saveReview(
         ContactReviewItem(
           kind: ContactReviewKind.refused,
@@ -4090,9 +4250,16 @@ class _Held {
   static const item = 'item';
 
   /// The answers whose item is put back when their write is refused: Use
-  /// Gmail's, Use Hadco's and Use the other value, which leave a pair's
-  /// other side a tap away, and Retry, whose item is the refusal's own.
-  static const asksAgain = {'useGoogle', 'useGraph', 'useValue', 'retry'};
+  /// Gmail's, Use Hadco's, Use the other value and Merge, which leave a
+  /// pair's other side a tap away, and Retry, whose item is the refusal's
+  /// own.
+  static const asksAgain = {
+    'useGoogle',
+    'useGraph',
+    'useValue',
+    'merge',
+    'retry',
+  };
 
   /// [r] as kept under [item]; null when its data is not JSON.
   static Map<String, Object?>? itemOf(ContactReview r) {
@@ -5774,7 +5941,12 @@ abstract final class _Look {
   static Map<String, Object?> dataOf(ContactReview r) =>
       _Run._decode(r.data) ?? const {};
 
-  static ContactSyncLook? of(ContactReview r) {
+  static List<ContactField> fieldsOf(Map<String, Object?> data) => [
+    for (final f in data['fields'] is List ? data['fields']! as List : const [])
+      if (f is String) ?ContactField.byName(f),
+  ];
+
+  static ContactSyncLook? of(ContactReview r, {ContactMergeDraft? merge}) {
     final id = r.reviewId;
     if (id == null) return null;
     final kind = ContactReviewKind.values.firstWhereOrNull(
@@ -5785,10 +5957,7 @@ abstract final class _Look {
     final reason = ContactReviewReason.values.firstWhereOrNull(
       (k) => k.name == data['reason'],
     );
-    final fields = [
-      for (final f in data['fields'] is List ? data['fields']! as List : const [])
-        if (f is String) ?ContactField.byName(f),
-    ];
+    final fields = fieldsOf(data);
     final google = SyncedContact.fromJson(data['google']);
     final graph = SyncedContact.fromJson(data['graph']);
     final losing = SyncedContact.fromJson(data['losing']);
@@ -5858,6 +6027,7 @@ abstract final class _Look {
         ],
         ContactReviewKind.refused => const [ContactSyncChoice.retry],
       },
+      merge: merge,
       answer: _choiceOf(answer?['kind'], kind),
       createdAt: r.createdAt,
     );
@@ -5872,6 +6042,7 @@ abstract final class _Look {
         'useGoogle' => ContactSyncChoice.useGoogle,
         'useGraph' => ContactSyncChoice.useGraph,
         'useValue' => ContactSyncChoice.useOther,
+        'merge' => ContactSyncChoice.merge,
         'copyBack' => ContactSyncChoice.copyBack,
         'deleteHereToo' => ContactSyncChoice.deleteHereToo,
         'keepOnlyHere' => ContactSyncChoice.keepOnlyHere,

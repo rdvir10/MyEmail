@@ -2105,6 +2105,89 @@ class _LooksScreenState extends ConsumerState<_LooksScreen> {
   final Map<int, ({ContactSyncChoice choice, String version})> _gaveHere =
       {};
 
+  /// The values picked here for Merge, by item, with the version of the
+  /// two contacts they were picked on: should those change, they are picked
+  /// again.
+  final Map<int, ({String version, Map<ContactField, ContactPick> picks})>
+      _picked = {};
+
+  /// [l]'s picks: those made here, and the suggestions for the rest.
+  Map<ContactField, ContactPick> _picksOf(ContactSyncLook l) {
+    final draft = l.merge;
+    if (draft == null) return const {};
+    final made = _picked[l.id];
+    return draft.filled(
+      made != null && made.version == draft.version ? made.picks : const {},
+    );
+  }
+
+  void _pick(ContactSyncLook l, ContactField f, ContactPick pick) =>
+      setState(() {
+        _picked[l.id] = (
+          version: l.merge!.version,
+          picks: {..._picksOf(l), f: pick},
+        );
+      });
+
+  /// [l] merged with the picks shown.
+  Future<void> _merge(ContactSyncLook l) => _act(
+        context,
+        () async {
+          final taken = await _sync.mergeLooks({
+            l.id: ContactMergeAsk(
+              version: l.merge!.version,
+              picks: _picksOf(l),
+            ),
+          });
+          _given(
+            {if (taken.contains(l.id)) l.id: _versionOf(l)},
+            ContactSyncChoice.merge,
+          );
+        },
+        onFailure: _readAgain,
+      );
+
+  /// Merge all: what each of [looks] would become, on a screen of its own,
+  /// where Ron saves a backup and says yes or goes back. Those shown now,
+  /// with the picks made now, and no others.
+  Future<void> _mergeAll(List<ContactSyncLook> looks, String graphName) async {
+    final ready =
+        <({ContactSyncLook look, ContactMergeAsk ask, ContactMerge merge})>[];
+    final open = <ContactSyncLook>[];
+    for (final l in looks) {
+      final picks = _picksOf(l);
+      final merge = l.merge?.merge(picks);
+      if (merge == null) {
+        open.add(l);
+      } else {
+        ready.add((
+          look: l,
+          ask: ContactMergeAsk(version: l.merge!.version, picks: picks),
+          merge: merge,
+        ));
+      }
+    }
+    final versions = {for (final r in ready) r.look.id: _versionOf(r.look)};
+    final taken = await ContactSyncScreen._putOver(
+      context,
+      () => Navigator.of(context).push<Set<int>>(
+        MaterialPageRoute(
+          builder: (_) => _MergeAllScreen(
+            ready: ready,
+            open: open,
+            graphName: graphName,
+          ),
+        ),
+      ),
+    );
+    if (taken == null) return;
+    _given(
+      {for (final id in taken) id: ?versions[id]},
+      ContactSyncChoice.merge,
+    );
+    _readAgain();
+  }
+
   /// Each item's version, worked out once for each item as listed: a done
   /// item is drawn again at every status, up to four times a second while
   /// a sync runs.
@@ -2242,6 +2325,9 @@ class _LooksScreenState extends ConsumerState<_LooksScreen> {
             looks: differing,
             named: [for (final id in _named) ?_seen[id]],
             graphName: graphName,
+            onMergeAll: differing.any((l) => l.merge != null)
+                ? () => _mergeAll(differing, graphName)
+                : null,
             onAnswer: (c, named) => _act(
               context,
               () async {
@@ -2273,6 +2359,9 @@ class _LooksScreenState extends ConsumerState<_LooksScreen> {
               done: !listed,
               doneWith: listed ? null : _doneWith(look),
               carrying: !listed && !_over.contains(look.id),
+              picks: _picksOf(look),
+              onPick: (f, pick) => _pick(look, f, pick),
+              onMerge: () => _merge(look),
               onAnswer: (choice, {candidateId}) => _act(
                 context,
                 () async {
@@ -2303,6 +2392,7 @@ class _AllDiffering extends StatelessWidget {
     required this.named,
     required this.graphName,
     required this.onAnswer,
+    this.onMergeAll,
   });
 
   /// The pairs it answers: those shown whose details differ, with no
@@ -2317,6 +2407,10 @@ class _AllDiffering extends StatelessWidget {
   /// id to its version.
   final void Function(ContactSyncChoice choice, Map<int, String> looks)
       onAnswer;
+
+  /// Merge all, where any of them can be merged: the main button then, and
+  /// one side's details for all of them the lesser ones.
+  final VoidCallback? onMergeAll;
 
   Future<void> _answer(BuildContext context, ContactSyncChoice c) async {
     // Those the count came from, taken as the button is tapped: the
@@ -2426,16 +2520,29 @@ class _AllDiffering extends StatelessWidget {
             spacing: 8,
             runSpacing: 8,
             children: [
+              if (onMergeAll case final mergeAll?)
+                FilledButton(
+                  key: const ValueKey('contact-sync-all:merge'),
+                  onPressed: open ? mergeAll : null,
+                  child: const Text('Merge all\u2026'),
+                ),
               for (final (c, label) in [
                 (ContactSyncChoice.useGoogle, "Use Gmail's for all"),
                 (ContactSyncChoice.useGraph, "Use $graphName's for all"),
                 (ContactSyncChoice.leaveAsTheyAre, 'Leave all as they are'),
               ])
-                FilledButton.tonal(
-                  key: ValueKey('contact-sync-all:${c.name}'),
-                  onPressed: open ? () => _answer(context, c) : null,
-                  child: Text(label),
-                ),
+                if (onMergeAll != null)
+                  TextButton(
+                    key: ValueKey('contact-sync-all:${c.name}'),
+                    onPressed: open ? () => _answer(context, c) : null,
+                    child: Text(label),
+                  )
+                else
+                  FilledButton.tonal(
+                    key: ValueKey('contact-sync-all:${c.name}'),
+                    onPressed: open ? () => _answer(context, c) : null,
+                    child: Text(label),
+                  ),
             ],
           ),
         ],
@@ -2457,6 +2564,9 @@ class _LookTile extends StatelessWidget {
     this.done = false,
     this.doneWith,
     this.carrying = false,
+    this.picks = const {},
+    this.onPick,
+    this.onMerge,
   });
 
   final ContactSyncLook look;
@@ -2474,6 +2584,12 @@ class _LookTile extends StatelessWidget {
   /// done, for the server may refuse its write.
   final bool carrying;
 
+  /// For Merge: the value picked for each detail, a tap on another, and the
+  /// button.
+  final Map<ContactField, ContactPick> picks;
+  final void Function(ContactField field, ContactPick pick)? onPick;
+  final VoidCallback? onMerge;
+
   /// The answers that need no run: the item just goes.
   static const _doneAtOnce = {
     ContactSyncChoice.leaveAsTheyAre,
@@ -2489,6 +2605,11 @@ class _LookTile extends StatelessWidget {
     final answer = l.answer;
     final showsValues = l.kind == ContactReviewKind.differing ||
         l.kind == ContactReviewKind.clash;
+    final draft = l.merge;
+    final missing = [
+      for (final f in draft?.fields ?? const <ContactField>[])
+        if (!picks.containsKey(f)) _fieldLabel(f),
+    ];
     return Padding(
       key: ValueKey('contact-sync-look:${l.id}'),
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
@@ -2498,7 +2619,18 @@ class _LookTile extends StatelessWidget {
           Text(_title(l.title), style: theme.textTheme.titleSmall),
           const SizedBox(height: 4),
           Text(_lookLine(l, graphName)),
-          if (showsValues)
+          if (draft != null)
+            _MergePicks(
+              id: l.id,
+              draft: draft,
+              picks: picks,
+              graphName: graphName,
+              // Once answered they say what was merged, not what might be.
+              answered: done || answer != null,
+              merged: (done ? doneWith : answer) == ContactSyncChoice.merge,
+              onPick: onPick,
+            )
+          else if (showsValues)
             for (final f in l.fields) ...[
               const SizedBox(height: 6),
               Text(_fieldLabel(f), style: theme.textTheme.labelMedium),
@@ -2534,8 +2666,20 @@ class _LookTile extends StatelessWidget {
               spacing: 8,
               runSpacing: 8,
               children: [
+                if (draft != null)
+                  FilledButton(
+                    key: ValueKey('contact-sync-look:${l.id}:merge'),
+                    onPressed: missing.isEmpty ? onMerge : null,
+                    child: const Text('Merge'),
+                  ),
                 for (final c in _offered(l))
-                  if (c == ContactSyncChoice.samePerson &&
+                  if (draft != null)
+                    TextButton(
+                      key: ValueKey('contact-sync-look:${l.id}:${c.name}'),
+                      onPressed: () => onAnswer(c),
+                      child: Text(_lookChoiceLabel(l, c, graphName)),
+                    )
+                  else if (c == ContactSyncChoice.samePerson &&
                       l.candidates.length > 1)
                     for (final candidate in l.candidates)
                       OutlinedButton(
@@ -2561,6 +2705,13 @@ class _LookTile extends StatelessWidget {
                     ),
               ],
             ),
+          if (missing.isNotEmpty && answer == null && !done) ...[
+            const SizedBox(height: 6),
+            Text(
+              'To merge, tap the value to go by for: ${missing.join(', ')}.',
+              style: muted,
+            ),
+          ],
           if (l.kind == ContactReviewKind.refused &&
               answer == null &&
               !done) ...[
@@ -2579,6 +2730,326 @@ class _LookTile extends StatelessWidget {
       value == null || value.trim().isEmpty ? '(none)' : value;
 }
 
+/// The details to choose for Merge, each side's value a row to tap, and
+/// under them where the values not picked are kept.
+class _MergePicks extends StatelessWidget {
+  const _MergePicks({
+    required this.id,
+    required this.draft,
+    required this.picks,
+    required this.graphName,
+    required this.answered,
+    required this.merged,
+    this.onPick,
+  });
+
+  final int id;
+  final ContactMergeDraft draft;
+  final Map<ContactField, ContactPick> picks;
+  final String graphName;
+
+  /// Answered: nothing to tap any more, and the picks are shown only where
+  /// the answer was Merge ([merged]).
+  final bool answered;
+  final bool merged;
+  final void Function(ContactField field, ContactPick pick)? onPick;
+
+  String _said(ContactField f, ContactPick pick) => switch (pick) {
+        ContactPick.google => 'Gmail: ${draft.shown(f, pick)}',
+        ContactPick.graph => '$graphName: ${draft.shown(f, pick)}',
+        ContactPick.both => "Both: Gmail's, then what $graphName's add",
+      };
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final showPicks = !answered || merged;
+    final muted = theme.textTheme.bodySmall
+        ?.copyWith(color: theme.colorScheme.onSurfaceVariant);
+    final kept = draft.merge(picks)?.kept ?? const <ContactKept>[];
+    // The one thing a merge drops, and only when Ron says so.
+    final replaced = switch (picks[ContactField.notes]) {
+      ContactPick.google => "$graphName's notes are replaced with Gmail's.",
+      ContactPick.graph => "Gmail's notes are replaced with $graphName's.",
+      _ => null,
+    };
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        for (final f in draft.fields) ...[
+          const SizedBox(height: 6),
+          Text(_fieldLabel(f), style: theme.textTheme.labelMedium),
+          for (final pick in {...draft.options(f), ..._sides})
+            _row(context, f, pick, picked: showPicks && picks[f] == pick),
+        ],
+        // Answered another way, it keeps its room, so that nothing under
+        // it moves.
+        Visibility(
+          visible: showPicks,
+          maintainSize: true,
+          maintainAnimation: true,
+          maintainState: true,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              for (final k in kept) ...[
+                const SizedBox(height: 6),
+                Text('Kept too: ${k.value} (${_keptWhere(k)})', style: muted),
+              ],
+              if (replaced != null) ...[
+                const SizedBox(height: 6),
+                Text(replaced, style: muted),
+              ],
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  static const _sides = [ContactPick.google, ContactPick.graph];
+
+  Widget _row(
+    BuildContext context,
+    ContactField f,
+    ContactPick pick, {
+    required bool picked,
+  }) {
+    final scheme = Theme.of(context).colorScheme;
+    final tap = answered || !draft.options(f).contains(pick) || onPick == null
+        ? null
+        : () => onPick!(f, pick);
+    return Semantics(
+      inMutuallyExclusiveGroup: true,
+      checked: picked,
+      enabled: tap != null,
+      child: InkWell(
+        key: ValueKey('contact-sync-pick:$id:${f.name}:${pick.name}'),
+        onTap: tap,
+        borderRadius: BorderRadius.circular(6),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 44),
+          child: Row(
+            children: [
+              Icon(
+                picked
+                    ? Icons.radio_button_checked
+                    : Icons.radio_button_unchecked,
+                size: 20,
+                color: picked
+                    ? scheme.primary
+                    : scheme.onSurfaceVariant
+                        .withValues(alpha: tap == null ? 0.38 : 1),
+              ),
+              const SizedBox(width: 10),
+              Expanded(child: Text(_said(f, pick))),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Where a value not picked goes, in a few words.
+String _keptWhere(ContactKept k) => switch (k.place) {
+      ContactField.homePhones => 'as a home phone',
+      ContactField.workPhones => 'as a work phone',
+      ContactField.otherAddress => 'as the other address',
+      ContactField.nickname => 'as the nickname',
+      _ => 'in the notes',
+    };
+
+/// Merge all: every contact with what it will hold in both address books,
+/// and the only question asked before they are merged. Pops with the ids
+/// taken; backed out of, with nothing.
+class _MergeAllScreen extends ConsumerStatefulWidget {
+  const _MergeAllScreen({
+    required this.ready,
+    required this.open,
+    required this.graphName,
+  });
+
+  final List<({ContactSyncLook look, ContactMergeAsk ask, ContactMerge merge})>
+      ready;
+
+  /// Those passed over: a detail of theirs is for Ron to choose first.
+  final List<ContactSyncLook> open;
+  final String graphName;
+
+  @override
+  ConsumerState<_MergeAllScreen> createState() => _MergeAllScreenState();
+}
+
+class _MergeAllScreenState extends ConsumerState<_MergeAllScreen>
+    with _WaitsForFront {
+  bool _working = false;
+  String? _said;
+  Object? _problem;
+
+  /// Both address books saved as two files, as Save backup saves them:
+  /// true once both are. Backed out of either, nothing is merged.
+  Future<bool> _backUp(bool Function() open) async {
+    final files = ref.read(backupFilesProvider);
+    final backup = await ref.read(mailEngineProvider).contactSync.backup();
+    if (!open() || !await _untilInFront() || !open()) return false;
+    final saved = <ContactSide>{};
+    for (final file in backup) {
+      final ok = await files.save(
+        fileName: file.fileName,
+        contents: file.contents,
+        mimeType: file.mimeType,
+        dialogTitle:
+            "Save ${_sideName(file.side, widget.graphName)}'s contacts",
+      );
+      if (!open()) return false;
+      if (!ok) break;
+      saved.add(file.side);
+    }
+    if (saved.length == ContactSide.values.length) return true;
+    setState(
+      () => _said = 'A backup file was not saved, so nothing is merged.',
+    );
+    return false;
+  }
+
+  Future<void> _go({required bool backup}) async {
+    final sync = ref.read(mailEngineProvider).contactSync;
+    final navigator = Navigator.of(context);
+    final route = ModalRoute.of(context);
+    bool open() => mounted && (route?.isActive ?? true);
+    setState(() {
+      _working = true;
+      _said = null;
+      _problem = null;
+    });
+    try {
+      if (backup && !await _backUp(open)) return;
+      final taken = await sync.mergeLooks({
+        for (final r in widget.ready) r.look.id: r.ask,
+      });
+      if (open()) navigator.pop(taken);
+    } catch (e) {
+      if (mounted) setState(() => _problem = e);
+    } finally {
+      if (mounted) setState(() => _working = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final n = widget.ready.length;
+    final contacts = _count(n, 'contact', 'contacts');
+    return Scaffold(
+      appBar: AppBar(title: const Text('Merge all'), centerTitle: false),
+      body: _Body(
+        children: [
+          _Para(
+            n == 0
+                ? 'No contact is ready to merge: each has a detail for you to '
+                    'choose first.'
+                : 'What $contacts will hold in both Gmail and '
+                    '${widget.graphName}. Nothing changes until you tap a '
+                    'button here.',
+            top: 16,
+          ),
+          if (n > 0)
+            _Buttons([
+              FilledButton(
+                key: const ValueKey('contact-sync-merge-all:backup'),
+                onPressed: _working ? null : () => _go(backup: true),
+                child: Text('Save backup and merge $n'),
+              ),
+              TextButton(
+                key: const ValueKey('contact-sync-merge-all:now'),
+                onPressed: _working ? null : () => _go(backup: false),
+                child: const Text('Merge without a backup'),
+              ),
+            ]),
+          if (_working) const _Working(),
+          if (_said case final said?) _Para(said),
+          if (_problem case final e?)
+            _Problem(doing: 'Merging the contacts', error: e),
+          if (widget.open.isNotEmpty) ...[
+            _Heading('Passed over (${widget.open.length})'),
+            _Para(
+              '${[for (final l in widget.open) _title(l.title)].join(' \u00b7 ')}'
+              '. Each has a detail for you to choose on Needs a look.',
+              key: const ValueKey('contact-sync-merge-all:open'),
+            ),
+          ],
+          for (final r in widget.ready) ...[
+            const Divider(height: 1),
+            Padding(
+              key: ValueKey('contact-sync-merge-all:${r.look.id}'),
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    _title(r.look.title),
+                    style: theme.textTheme.titleSmall,
+                  ),
+                  for (final (f, value) in _held(r.merge)) ...[
+                    const SizedBox(height: 6),
+                    Text(_fieldLabel(f), style: theme.textTheme.labelMedium),
+                    Text(value),
+                  ],
+                ],
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  /// The details chosen, and those that take a value not picked, as they
+  /// will be.
+  static List<(ContactField, String)> _held(ContactMerge merge) => [
+        for (final f in ContactField.values)
+          if (merge.differing.contains(f) ||
+              merge.kept.any((k) => k.place == f))
+            (f, merge.shown(f)),
+      ];
+}
+
+/// For a screen that opens the save dialog once a file has been read: not
+/// over whatever is in front by then.
+mixin _WaitsForFront<W extends ConsumerStatefulWidget> on ConsumerState<W> {
+  /// In front, or, as under test, nothing has said otherwise.
+  static bool _inFront() =>
+      isInFront() || WidgetsBinding.instance.lifecycleState == null;
+
+  /// Waiting for MyEmail to be in front again, to open the save dialog:
+  /// false once the screen closes.
+  Completer<bool>? _front;
+
+  /// True once MyEmail is in front, now or later (the screen off, a call,
+  /// the shade, another app focused beside it); false if the screen closes
+  /// first. Put away, MyEmail closes the screen.
+  Future<bool> _untilInFront() async {
+    if (_inFront()) return true;
+    final front = _front = Completer<bool>();
+    final back = AppLifecycleListener(onResume: () {
+      if (!front.isCompleted) front.complete(true);
+    });
+    try {
+      return await front.future;
+    } finally {
+      back.dispose();
+      if (identical(_front, front)) _front = null;
+    }
+  }
+
+  @override
+  void dispose() {
+    if (_front case final front? when !front.isCompleted) front.complete(false);
+    super.dispose();
+  }
+}
+
 /// Duplicates to merge when you like: each person held more than once, how
 /// many copies each side holds, and which side's copy is synced. Gmail's
 /// copies are Ron's to merge, in Google Contacts, and the sync follows
@@ -2593,7 +3064,8 @@ class _DuplicatesScreen extends ConsumerStatefulWidget {
   ConsumerState<_DuplicatesScreen> createState() => _DuplicatesScreenState();
 }
 
-class _DuplicatesScreenState extends ConsumerState<_DuplicatesScreen> {
+class _DuplicatesScreenState extends ConsumerState<_DuplicatesScreen>
+    with _WaitsForFront {
   /// Save backup and merge: the backup file being read or saved, or the
   /// merge asked for.
   bool _saving = false;
@@ -2671,37 +3143,6 @@ class _DuplicatesScreenState extends ConsumerState<_DuplicatesScreen> {
         _said = said;
         _saidWith = _lastNow();
       });
-
-  /// In front, or, as under test, nothing has said otherwise.
-  static bool _inFront() =>
-      isInFront() || WidgetsBinding.instance.lifecycleState == null;
-
-  /// Waiting for MyEmail to be in front again, to open the save dialog:
-  /// false once the screen closes.
-  Completer<bool>? _front;
-
-  /// True once MyEmail is in front, now or later (the screen off, a call,
-  /// the shade, another app focused beside it); false if the screen closes
-  /// first. Put away, MyEmail closes the screen.
-  Future<bool> _untilInFront() async {
-    if (_inFront()) return true;
-    final front = _front = Completer<bool>();
-    final back = AppLifecycleListener(onResume: () {
-      if (!front.isCompleted) front.complete(true);
-    });
-    try {
-      return await front.future;
-    } finally {
-      back.dispose();
-      if (identical(_front, front)) _front = null;
-    }
-  }
-
-  @override
-  void dispose() {
-    if (_front case final front? when !front.isCompleted) front.complete(false);
-    super.dispose();
-  }
 
   /// The merge is asked for only once the Microsoft side's backup file is
   /// saved, through the save dialog as Save backup saves it: a save backed
@@ -3876,6 +4317,7 @@ String _choiceLabel(ContactSyncChoice c, String graphName) => switch (c) {
       ContactSyncChoice.useGoogle => "Use Gmail's",
       ContactSyncChoice.useGraph => "Use $graphName's",
       ContactSyncChoice.leaveAsTheyAre => 'Leave as they are',
+      ContactSyncChoice.merge => 'Merge',
       ContactSyncChoice.useOther => 'Use the other',
       ContactSyncChoice.keepNewer => 'Keep the newer',
       ContactSyncChoice.copyBack => 'Copy it back',
@@ -3950,6 +4392,9 @@ String _lookLine(ContactSyncLook l, String graphName) {
         _ => 'It could not be placed safely, so it was not copied.',
       };
       return 'New in ${side(here)}. $why';
+    case ContactReviewKind.differing when l.merge != null:
+      return 'In both, and paired. These details differ. Merge keeps both: '
+          'the value marked is the one to go by, and the other is kept too.';
     case ContactReviewKind.differing:
       return 'In both, and paired. These details differ, and are left as '
           'they are on both sides until you choose:';
