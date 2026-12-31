@@ -132,8 +132,22 @@ class ContactMergeDraft {
     if (offered.length == 1 || f == ContactField.notes) return offered.first;
     final g = _value(google, f);
     final h = _value(graph, f);
-    if (_holds(f, g, h)) return ContactPick.google;
-    if (_holds(f, h, g)) return ContactPick.graph;
+    // The same words: the one better split into its parts, and with
+    // nothing between them Gmail's, since neither loses anything.
+    final gSays = _says(f, g, h);
+    final hSays = _says(f, h, g);
+    if (gSays && hSays) {
+      final more = _parts(h).compareTo(_parts(g));
+      if (more != 0) return more > 0 ? ContactPick.graph : ContactPick.google;
+      return _later ?? ContactPick.google;
+    }
+    if (gSays || _holds(f, g, h)) return ContactPick.google;
+    if (hSays || _holds(f, h, g)) return ContactPick.graph;
+    return _later;
+  }
+
+  /// The side edited last, where both times are known.
+  ContactPick? get _later {
     final gAt = googleEditedAt;
     final hAt = graphEditedAt;
     if (gAt == null || hAt == null || gAt.isAtSameMomentAs(hAt)) return null;
@@ -213,7 +227,7 @@ class ContactMergeDraft {
           ? _value(graph, f)
           : _value(google, f);
       both(f, picked);
-      if (_holds(f, picked, other)) continue;
+      if (_holds(f, picked, other) || _says(f, picked, other)) continue;
       final value = _oneLine(SyncedContact.describe(f, other));
       // How a name is said is no part of it as shown: a line of its own.
       if (other is ContactName) {
@@ -394,6 +408,59 @@ class ContactMergeDraft {
         return false;
     }
   }
+
+  /// Whether the name or address [a] is made of the very words of [b],
+  /// only split into parts otherwise, or an address's in another order: an
+  /// address whose city also holds the state and postal code, say. Kept
+  /// beside [a], [b] would be the same thing twice. Not where [b] has a
+  /// country, or a way of saying the name, that [a] lacks.
+  static bool _says(ContactField f, Object? a, Object? b) {
+    bool same(List<String> x, List<String> y) =>
+        x.isNotEmpty && const ListEquality<String>().equals(x, y);
+    switch (f.kind) {
+      case ContactValueKind.name:
+        final x = a! as ContactName;
+        final y = b! as ContactName;
+        return _partsIn([
+              (y.phoneticGiven, x.phoneticGiven),
+              (y.phoneticFamily, x.phoneticFamily),
+            ]) &&
+            same(_split(x.shown), _split(y.shown));
+      case ContactValueKind.address:
+        final x = a! as ContactAddress;
+        final y = b! as ContactAddress;
+        final country = ContactNormaliser.countryKey(y.country);
+        List<String> words(ContactAddress c) => _split(
+          [c.street, c.city, c.region, c.postalCode].nonNulls.join(' '),
+        );
+        return (country == null ||
+                country == ContactNormaliser.countryKey(x.country)) &&
+            same(words(x)..sort(), words(y)..sort());
+      default:
+        return false;
+    }
+  }
+
+  /// How many parts a name or an address is split into.
+  static int _parts(Object? v) => switch (v) {
+    final ContactName n => [
+      n.given,
+      n.middle,
+      n.family,
+      n.prefix,
+      n.suffix,
+      n.phoneticGiven,
+      n.phoneticFamily,
+    ].nonNulls.length,
+    final ContactAddress a => [
+      a.street,
+      a.city,
+      a.region,
+      a.postalCode,
+      a.country,
+    ].nonNulls.length,
+    _ => 0,
+  };
 
   /// Every part there is ([$1]) is in the one it is compared with ([$2]).
   static bool _partsIn(List<(String?, String?)> parts) => parts.every(

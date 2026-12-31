@@ -38,6 +38,75 @@ void main() {
   ContactAddress address(String? street, {String? city, String? zip}) =>
       ContactAddress.of(street: street, city: city, postalCode: zip)!;
 
+  group('the same words split otherwise are one value', () {
+    const work = ContactField.workAddress;
+    ContactAddress us(
+      String street,
+      String city, {
+      String? region,
+      String? zip,
+      String? country = 'United States of America',
+    }) => ContactAddress.of(
+      street: street,
+      city: city,
+      region: region,
+      postalCode: zip,
+      country: country,
+    )!;
+    final split = us('1 Elm St', 'Troy', region: 'NY', zip: '12180');
+    final lump = us('1 Elm St', 'Troy, NY 12180');
+
+    /// The merge, by the suggestion alone, which has nothing to keep.
+    ContactMerge clean(ContactField f, Object g, Object h) {
+      final d = draft(c({f: g}), c({f: h}))!;
+      final m = d.merge(d.filled(const {}))!;
+      expect(m.kept, isEmpty);
+      expect(m.fields, {f});
+      return m;
+    }
+
+    test('an address: the one better split, and no Other address', () {
+      expect(clean(work, split, lump).graph.address(work), split);
+      expect(clean(work, lump, split).google.address(work), split);
+      // Taken the other way by Ron, it is not kept twice either.
+      final d = draft(c({work: split}), c({work: lump}))!;
+      expect(d.merge({work: graph})!.kept, isEmpty);
+      // The country written otherwise, and the lines in another order.
+      clean(work, split, us('1 Elm St', 'Troy, NY 12180', country: 'US'));
+      clean(
+        work,
+        us('Suite 150\n1 Elm St', 'Troy', region: 'NY', zip: '12180'),
+        us('1 Elm St\nSuite 150', 'Troy', region: 'NY', zip: '12180'),
+      );
+    });
+
+    test('a word more, or a country the other lacks, is still kept', () {
+      final flat = us('1 Elm St Flat 2', 'Troy, NY 12180');
+      final d = draft(c({work: split}), c({work: flat}))!;
+      expect(d.merge({work: google})!.kept, hasLength(1));
+      final bare = us('1 Elm St', 'Troy', region: 'NY', zip: '12180',
+          country: null);
+      expect(clean(work, bare, lump).google.address(work), lump);
+      final e = draft(c({work: bare}), c({work: lump}))!;
+      expect(e.merge({work: google})!.kept, hasLength(1));
+      final other = us('1 Elm St', 'Troy, NY 12180', country: 'Canada');
+      expect(suggested(work, split, other), isNull);
+    });
+
+    test('a name: the one better split, with no nickname', () {
+      const f = ContactField.name;
+      final parts =
+          ContactName.of(given: 'Mark', middle: 'W.', family: 'Cole')!;
+      final lump = ContactName.of(given: 'Mark W.', family: 'Cole')!;
+      expect(clean(f, lump, parts).google[f], parts);
+      expect(clean(f, parts, lump).graph[f], parts);
+      // In another order it is another name.
+      final james = ContactName.of(given: 'James', family: 'John')!;
+      final john = ContactName.of(given: 'John', family: 'James')!;
+      expect(suggested(f, james, john), isNull);
+    });
+  });
+
   group('the fuller value is suggested', () {
     test('of a job title or company: the one with all the other says', () {
       expect(suggested(ContactField.jobTitle, 'Buyer', 'Head buyer'), graph);
