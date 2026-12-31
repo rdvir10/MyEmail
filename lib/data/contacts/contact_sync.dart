@@ -530,12 +530,17 @@ class ContactSync implements ContactSyncService {
     }
     final data = _Look.dataOf(r);
     final edited = data['edited'];
+    // Refused, a side may hold what its base does not yet ([_noteNow]).
+    final now = link.reason == ContactHeldReason.refused ? data['now'] : null;
+    SyncedContact held(String side, String? base) => SyncedContact.fromJson(
+      now is Map && now[side] is Map ? now[side] : _Run._decode(base),
+    );
     DateTime? at(String side) => edited is Map && edited[side] is String
         ? DateTime.tryParse(edited[side] as String)
         : null;
     return ContactMergeDraft.of(
-      google: SyncedContact.fromJson(_Run._decode(link.googleBase)),
-      graph: SyncedContact.fromJson(_Run._decode(link.graphBase)),
+      google: held('google', link.googleBase),
+      graph: held('graph', link.graphBase),
       differing: _Look.fieldsOf(data),
       normaliser: norm,
       googleEditedAt: at('google'),
@@ -2450,8 +2455,12 @@ class _Run {
       }
 
       await store.dropReviews(dropReviews);
+      final listed = _timesWanted.isEmpty
+          ? const <int?>{}
+          : {for (final r in await store.reviews(pairId)) r.reviewId};
       for (final r in _timesWanted) {
-        if (dropReviews.contains(r.reviewId)) continue;
+        // One Ron did away with since the run read it stays away.
+        if (!listed.contains(r.reviewId)) continue;
         // With no id: any answer queued meanwhile stays.
         await store.saveReview(
           ContactReview(
@@ -2547,7 +2556,8 @@ class _Run {
   }
 
   /// [answers], just taken off the pair ([_carriedOut]) with the server
-  /// refusing the write that carried them out and nothing written: the
+  /// refusing the write that carried them out and nothing written (or, for
+  /// a Merge, not all of it): the
   /// item each was given on is put back as Ron saw it ([_Held.item]),
   /// unanswered, beside the refusal's own item (which offers only Retry),
   /// so that he can choose again, the other side for one; a Retry's item
@@ -2976,6 +2986,8 @@ class _Run {
     var googleWritten = false;
     var graphWritten = false;
     String? googleName = p.googleName;
+    // Given up part way, a contact changing again as it was written.
+    var givenUp = false;
     for (var attempt = 0; ; attempt++) {
       ContactSide? stale;
       try {
@@ -3016,9 +3028,11 @@ class _Run {
         );
         return;
       }
+      givenUp = true;
       if (attempt > 0) break;
       final again = await _replanned(p, stale, gAnswer: gAnswer, hAnswer: hAnswer);
       if (again == null) break;
+      givenUp = false;
       await _replaceReviews(p, again.reviews);
       p = again.plan;
       gAnswer = null;
@@ -3049,7 +3063,15 @@ class _Run {
             : link.copyWith(googleName: googleName),
       );
       if (link.isPaired) await store.dropReviews(_refusedFor(p));
-      await _carriedOut(planned);
+      final answers = await _carriedOut(planned);
+      // A Merge given up is asked again: what it did not write would be
+      // left differing, with nothing to say so.
+      if (givenUp) {
+        await _askAgain([
+          for (final a in answers)
+            if (a['kind'] == ContactAnswerKind.merge.name) a,
+        ]);
+      }
     });
     if (googleWritten) tally.changedGoogle++;
     if (graphWritten) tally.changedGraph++;
@@ -3173,6 +3195,7 @@ class _Run {
         for (final a in answers)
           if (!wrote || a['kind'] == ContactAnswerKind.merge.name) a,
       ]);
+      await _noteNow(p, gAnswer: gAnswer, hAnswer: hAnswer);
       await _saveReview(
         ContactReviewItem(
           kind: ContactReviewKind.refused,
@@ -3186,6 +3209,46 @@ class _Run {
     tally.refused++;
     debugPrint('[myemail] contacts: a change was refused by '
         '${refusing == ContactSide.google ? 'Google' : 'Microsoft'}');
+  }
+
+  /// What each side of a refused pair holds now, noted on its item of
+  /// differing details, for Merge to start from. Its row's bases do not say:
+  /// a detail one side took and the other refused keeps its old ones, so
+  /// that it is tried again, and a merge made from those would never be of
+  /// the contacts as they are.
+  Future<void> _noteNow(
+    ContactLinkPlan p, {
+    Map<String, Object?>? gAnswer,
+    Map<String, Object?>? hAnswer,
+  }) async {
+    var g = p.googleNow;
+    var h = p.graphNow;
+    if (g == null || h == null) return;
+    if (gAnswer != null) {
+      g = g.withFieldsFrom(syncedFromPerson(gAnswer), p.googleWrite!.fields);
+    }
+    if (hAnswer != null) {
+      h = h.withFieldsFrom(syncedFromGraph(hAnswer), p.graphWrite!.fields);
+    }
+    for (final r in await store.reviews(pairId)) {
+      if (r.kind != ContactReviewKind.differing.name ||
+          r.googleName != p.googleName ||
+          r.graphId != p.graphId) {
+        continue;
+      }
+      await store.saveReview(
+        ContactReview(
+          pairId: pairId,
+          kind: r.kind,
+          googleName: r.googleName,
+          graphId: r.graphId,
+          data: jsonEncode({
+            ..._Look.dataOf(r),
+            'now': {'google': g.toJson(), 'graph': h.toJson()},
+          }),
+        ),
+      );
+    }
   }
 
   // Deletions.

@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:collection/collection.dart';
 import 'package:cryptography/dart.dart' show DartSha256;
 import 'package:flutter/foundation.dart' show immutable;
 
@@ -53,6 +54,7 @@ class ContactMergeDraft {
     required this.google,
     required this.graph,
     required this.fields,
+    required this.left,
     required this.normaliser,
     this.googleEditedAt,
     this.graphEditedAt,
@@ -71,19 +73,21 @@ class ContactMergeDraft {
     DateTime? graphEditedAt,
   }) {
     final asked = differing.toSet();
+    final fields = <ContactField>[];
+    final left = <ContactField>[];
+    for (final f in ContactField.values) {
+      if (!asked.contains(f) || f.isList) continue;
+      final g = _value(google, f);
+      final h = _value(graph, f);
+      if (normaliser.same(f, g, h)) continue;
+      final can = g != null && h != null && (_travels(g) || _travels(h));
+      (can ? fields : left).add(f);
+    }
     final draft = ContactMergeDraft._(
       google: google,
       graph: graph,
-      fields: [
-        for (final f in ContactField.values)
-          if (asked.contains(f) &&
-              !f.isList &&
-              _value(google, f) != null &&
-              _value(graph, f) != null &&
-              !normaliser.same(f, _value(google, f), _value(graph, f)) &&
-              (_travels(_value(google, f)) || _travels(_value(graph, f))))
-            f,
-      ],
+      fields: fields,
+      left: left,
       normaliser: normaliser,
       googleEditedAt: googleEditedAt,
       graphEditedAt: graphEditedAt,
@@ -96,6 +100,10 @@ class ContactMergeDraft {
 
   /// The details to choose, in the order the sync keeps them.
   final List<ContactField> fields;
+
+  /// Those that differ and cannot be merged: listed again on their own
+  /// once the rest is.
+  final List<ContactField> left;
   final ContactNormaliser normaliser;
 
   /// When each contact was last edited, where that is known to have been
@@ -207,20 +215,56 @@ class ContactMergeDraft {
       both(f, picked);
       if (_holds(f, picked, other)) continue;
       final value = _oneLine(SyncedContact.describe(f, other));
+      // How a name is said is no part of it as shown: a line of its own.
+      if (other is ContactName) {
+        final said = [other.phoneticGiven, other.phoneticFamily].nonNulls;
+        final now = picked! as ContactName;
+        if (said.isNotEmpty &&
+            !_partsIn([
+              (other.phoneticGiven, now.phoneticGiven),
+              (other.phoneticFamily, now.phoneticFamily),
+            ])) {
+          lines.add('Other name, as said: ${said.join(' ')}');
+          note(f, said.join(' '));
+        }
+        if (_wordsIn(other.shown, now.shown)) continue;
+      }
       if (value.isEmpty) continue;
       switch (f) {
         case ContactField.mobile:
-          final place = _phonePlace(g, h, other! as String);
-          touched.addAll([ContactField.homePhones, ContactField.workPhones]);
-          if (place.there) continue;
-          if (place.free case final to?) {
-            g = g.withValue(to, [...g.list(to), other]);
-            h = h.withValue(to, [...h.list(to), other]);
-            kept.add(ContactKept(f, value, to));
-          } else {
+          const lists = [ContactField.homePhones, ContactField.workPhones];
+          touched.addAll(lists);
+          final number = other! as String;
+          final key = normaliser.phoneKey(number);
+          bool has(SyncedContact c, ContactField f) =>
+              c.list(f).any((n) => normaliser.itemKey(f, n) == key);
+          // Room by what either side holds, a number held twice counted
+          // twice: Outlook takes so many entries, not so many numbers.
+          bool room(ContactField f) =>
+              g.list(f).length < f.slots! &&
+              h.list(f).length < f.slots! &&
+              {
+                    for (final n in [...g.list(f), ...h.list(f)])
+                      ?normaliser.itemKey(f, n),
+                  }.length <
+                  f.slots!;
+          // Where either side has it already, else the first with room.
+          final to =
+              lists.firstWhereOrNull(
+                (f) =>
+                    has(h, f) ||
+                    (has(g, f) && h.list(f).length < f.slots!),
+              ) ??
+              lists.firstWhereOrNull(room);
+          if (to == null) {
             lines.add('Other mobile: $value');
             note(f, value);
+            continue;
           }
+          final there = has(g, to) && has(h, to);
+          if (!has(g, to)) g = g.withValue(to, [...g.list(to), number]);
+          if (!has(h, to)) h = h.withValue(to, [...h.list(to), number]);
+          if (!there) kept.add(ContactKept(f, value, to));
         case ContactField.homeAddress || ContactField.workAddress
             when free(ContactField.otherAddress):
           both(ContactField.otherAddress, other);
@@ -283,6 +327,7 @@ class ContactMergeDraft {
     return ContactMerge(
       fields: touched,
       differing: fields,
+      left: left,
       googleSeen: only(google),
       graphSeen: only(graph),
       google: only(g),
@@ -291,39 +336,18 @@ class ContactMergeDraft {
     );
   }
 
-  /// Where [number] can go: nowhere when a list of either side holds it
-  /// already, else the first list Outlook has room in, counting what both
-  /// sides hold.
-  ({bool there, ContactField? free}) _phonePlace(
-    SyncedContact g,
-    SyncedContact h,
-    String number,
-  ) {
-    ContactField? open;
-    for (final f in const [
-      ContactField.homePhones,
-      ContactField.workPhones,
-    ]) {
-      final keys = {
-        for (final n in [...g.list(f), ...h.list(f)]) ?normaliser.itemKey(f, n),
-      };
-      if (keys.contains(normaliser.phoneKey(number))) {
-        return (there: true, free: null);
-      }
-      if (open == null && keys.length < f.slots!) open = f;
-    }
-    return (there: false, free: open);
-  }
-
   /// A name not picked, as a nickname: the given name alone where that is
-  /// all that differs (Bob for Robert Cole), else the whole name.
+  /// all that differs (Bob for Robert Cole), else the whole name, its
+  /// title and suffix with it.
   static String _nickname(ContactName picked, ContactName other) {
     String? key(String? s) => ContactNormaliser.textKey(s);
     final given = other.given;
     return given != null &&
             key(given) != key(picked.given) &&
             key(other.family) == key(picked.family) &&
-            key(other.middle) == key(picked.middle)
+            key(other.middle) == key(picked.middle) &&
+            key(other.prefix) == key(picked.prefix) &&
+            key(other.suffix) == key(picked.suffix)
         ? given
         : other.shown;
   }
@@ -338,7 +362,11 @@ class ContactMergeDraft {
       case ContactValueKind.name:
         final x = a! as ContactName;
         final y = b! as ContactName;
-        if (!x.hasParts || !y.hasParts) return _wordsIn(y.shown, x.shown);
+        if (!x.hasParts || !y.hasParts) {
+          return y.phoneticGiven == null &&
+              y.phoneticFamily == null &&
+              _wordsIn(y.shown, x.shown);
+        }
         return _partsIn([
           (y.given, x.given),
           (y.middle, x.middle),
@@ -473,6 +501,7 @@ class ContactMerge {
   const ContactMerge({
     required this.fields,
     required this.differing,
+    this.left = const [],
     required this.googleSeen,
     required this.graphSeen,
     required this.google,
@@ -485,6 +514,9 @@ class ContactMerge {
 
   /// Those that differed, which Ron chose.
   final List<ContactField> differing;
+
+  /// Those it could not merge ([ContactMergeDraft.left]).
+  final List<ContactField> left;
 
   final SyncedContact googleSeen;
   final SyncedContact graphSeen;
@@ -517,6 +549,7 @@ class ContactMerge {
   Map<String, Object?> toJson() => {
     'fields': [for (final f in fields) f.name],
     'differing': [for (final f in differing) f.name],
+    'left': [for (final f in left) f.name],
     'googleSeen': googleSeen.toJson(),
     'graphSeen': graphSeen.toJson(),
     'google': google.toJson(),
@@ -527,7 +560,7 @@ class ContactMerge {
   static ContactMerge? fromJson(Object? json) {
     if (json is! Map) return null;
     List<ContactField>? names(Object? list) {
-      if (list is! List || list.isEmpty) return null;
+      if (list is! List) return null;
       final fields = [
         for (final n in list) n is String ? ContactField.byName(n) : null,
       ];
@@ -536,13 +569,16 @@ class ContactMerge {
 
     final fields = names(json['fields']);
     final differing = names(json['differing']);
-    if (fields == null || differing == null) return null;
+    final left = names(json['left']);
+    if (fields == null || differing == null || left == null) return null;
+    if (differing.isEmpty) return null;
     for (final k in const ['googleSeen', 'graphSeen', 'google', 'graph']) {
       if (json[k] is! Map) return null;
     }
     return ContactMerge(
       fields: fields.toSet(),
       differing: differing,
+      left: left,
       googleSeen: SyncedContact.fromJson(json['googleSeen']),
       graphSeen: SyncedContact.fromJson(json['graphSeen']),
       google: SyncedContact.fromJson(json['google']),

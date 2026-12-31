@@ -2057,14 +2057,16 @@ ContactPairPlan planPairedContact({
     removes = true;
   }
 
-  if (merge != null && merging == null) {
-    // Not carried out: what Ron was asked about, where it differs still,
-    // is asked about again, as it is now.
-    for (final f in merge.differing) {
-      final g = _copied(gTarget, f);
-      final h = _copied(hTarget, f);
-      if (g == null || h == null || norm.same(f, g, h)) continue;
-      if (!differing.contains(f)) differing.add(f);
+  // Of what Ron was asked about, what differs still is asked about again,
+  // as it is now: all of it where the merge was not carried out, else the
+  // details it could not merge.
+  for (final f in [
+    if (merging == null) ...?merge?.differing,
+    ...?merge?.left,
+  ]) {
+    if (differing.contains(f)) continue;
+    if (!norm.same(f, _copied(gTarget, f), _copied(hTarget, f))) {
+      differing.add(f);
     }
   }
 
@@ -3047,7 +3049,10 @@ class _Planner {
           ContactAnswerKind.useValue ||
           ContactAnswerKind.merge:
         final row = g != null ? googleRow[g] : graphRow[h];
-        if (row == null || row.done) return dropped;
+        if (row == null) return dropped;
+        // Another answer about the pair is carried out by this run: this
+        // one waits for the next, and is not lost with its item.
+        if (row.done) return waiting;
         final bothIds = row.googleName != null && row.graphId != null;
         // Held as refused, with both its contacts: only an answer can end
         // it (Retry sends the change refused again), so it is carried out
@@ -3744,8 +3749,15 @@ class _Planner {
     final made = _comparePair(
       settings: ContactPairSettings(
         normaliser: norm,
-        googleUpdatedAt: gc?.updatedAt,
-        graphUpdatedAt: hc?.updatedAt,
+        // Only for what Merge suggests, a new pair having no clash: not
+        // that of a contact paired before, whose last edit may be the
+        // sync's own.
+        googleUpdatedAt: googleRow[g]?.state == ContactLinkState.paired
+            ? null
+            : gc?.updatedAt,
+        graphUpdatedAt: graphRow[h]?.state == ContactLinkState.paired
+            ? null
+            : hc?.updatedAt,
         newPair: true,
         googleKeeps: _googleKeeps(g),
       ),

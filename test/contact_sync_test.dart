@@ -2540,6 +2540,138 @@ void main() {
         expectMerged(ann, annH);
       });
 
+      test('Google never taking the joined notes: one side\'s settle it',
+          () async {
+        final (:ann, :annH, :look) = await annDiffering();
+        h.google.refuse = (p) => '${p['biographies']}'.contains('Prefers');
+        var status = await merge(look);
+        var back = status.needsALook.firstWhere(
+          (l) => l.kind == ContactReviewKind.differing,
+        );
+        expect(
+          back.merge!.graph.notes!.text,
+          notes,
+          reason: 'as Hadco holds them now',
+        );
+        // The number Hadco alone has moved is not lost to Gmail.
+        status = await merge(back, {ContactField.notes: ContactPick.google});
+        expect(status.needsALook, isEmpty);
+        expect(gNotes(ann), 'Met at the fair\nAlso: Acme');
+        expect(h.graph.contact(annH)!['personalNotes'], gNotes(ann));
+        expect(
+          phones(ann),
+          unorderedEquals(['mobile +1 202 555 0111', 'home +1 202 555 0100']),
+        );
+        h.requests.clear();
+        await h.later();
+        expect(h.contactWrites, isEmpty);
+      });
+
+      test('Outlook changing again at every write: given up, it is asked '
+          'again, and nothing is half known', () async {
+        final (:ann, :annH, :look) = await annDiffering();
+        var n = 0;
+        h.before = (r) async {
+          if (r.method == 'GET' &&
+              r.url.path.endsWith('/me/contacts/$annH') &&
+              n < 9) {
+            h.graph.editFromOutlook(annH, {'officeLocation': 'Room ${n++}'});
+          }
+        };
+        var status = await merge(look);
+        expect(n, greaterThan(1));
+        expect(gNotes(ann), 'Met at the fair');
+        expect(h.graph.contact(annH)!['personalNotes'], 'Prefers email');
+        expect(status.needsALook.single.kind, ContactReviewKind.differing);
+        expect(status.needsALook.single.answer, isNull);
+        h.before = null;
+        status = await h.later();
+        status = await merge(status.needsALook.single);
+        expectMerged(ann, annH);
+        expect(status.needsALook, isEmpty);
+      });
+
+      test('birthdays that cannot be merged are listed again by themselves',
+          () async {
+        final (:ann, :annH, :look) = await annDiffering();
+        final pairId = (await h.pair()).pairId;
+        final link = (await h.paired()).single;
+        // As two without a year are kept: neither ever travels.
+        await h.store.saveLink(
+          link.copyWith(
+            googleBase: jsonEncode({
+              ...jsonDecode(link.googleBase!) as Map,
+              'birthday': {'month': 5, 'day': 3},
+            }),
+            graphBase: jsonEncode({
+              ...jsonDecode(link.graphBase!) as Map,
+              'birthday': {'month': 6, 'day': 3},
+            }),
+          ),
+        );
+        h.google.editFromGmail(ann, {
+          'birthdays': [
+            {
+              'date': {'month': 5, 'day': 3},
+            },
+          ],
+        });
+        h.graph.editFromOutlook(annH, {'birthday': '1604-06-03T11:59:00Z'});
+        final r = (await h.store.reviews(pairId)).single;
+        final data = jsonDecode(r.data) as Map<String, Object?>;
+        await h.store.saveReview(
+          r.copyWith(
+            data: jsonEncode({
+              ...data,
+              'fields': [...data['fields']! as List, 'birthday'],
+            }),
+          ),
+        );
+        final now = (await h.status()).needsALook.single;
+        expect(now.merge!.left, [ContactField.birthday]);
+        final status = await merge(now);
+        expectMerged(ann, annH);
+        final left = status.needsALook.single;
+        expect(left.fields, [ContactField.birthday]);
+        expect(left.merge, isNull);
+        expect(look.id, now.id);
+      });
+
+      test('Use the other on a clash and Merge on the same pair, both queued: '
+          'neither is lost', () async {
+        final (:ann, :annH, :look) = await annDiffering();
+        h.google.editFromGmail(ann, {
+          'nicknames': [
+            {'value': 'Annie'},
+          ],
+        });
+        h.graph.editFromOutlook(annH, {'nickName': 'Nan'});
+        var status = await h.later();
+        final clash = status.needsALook.firstWhere(
+          (l) => l.kind == ContactReviewKind.clash,
+        );
+        h.before = (r) async => throw http.ClientException('offline');
+        await h.sync.mergeLooks({look.id: ask(status.needsALook.first)});
+        await h.sync.answerLook(clash.id, ContactSyncChoice.useOther);
+        await h.sync.stop();
+        h.before = null;
+        status = await h.later();
+        expect(
+          status.needsALook.single.answer,
+          ContactSyncChoice.useOther,
+          reason: 'waits for the next run',
+        );
+        expectMerged(ann, annH);
+        status = await h.later();
+        expect(status.needsALook, isEmpty);
+        final nick = h.graph.contact(annH)!['nickName'];
+        expect(nick, clash.losing);
+        expect(
+          ((h.google.person(ann)!['nicknames']! as List).first as Map)['value'],
+          nick,
+        );
+      });
+
       test('several at once, and one listed since is not among them',
           () async {
         final (:ann, :annH, :look) = await annDiffering();
@@ -2594,6 +2726,18 @@ void main() {
         h.requests.clear();
         await h.later();
         expect(h.requests.where((r) => Harness.readsContact(r, annH)), isEmpty);
+
+        // Done away with while the run reads: it is not brought back.
+        await forget();
+        final saved = await stored();
+        h.after = (r) {
+          if (Harness.readsContact(r, annH)) {
+            unawaited(h.store.dropReviews([saved.reviewId!]));
+          }
+        };
+        expect((await h.later()).needsALook, isEmpty);
+        h.after = null;
+        await h.store.putReviewBack(saved);
 
         // Edited since: perhaps the sync's own write, so not gone by.
         h.google.editFromGmail(ann, {

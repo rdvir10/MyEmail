@@ -122,6 +122,15 @@ void main() {
         draft(c({f: may}), c({f: const ContactBirthday(month: 6, day: 3)})),
         isNull,
       );
+      final more = draft(
+        c({f: may, ContactField.company: 'A'}),
+        c({
+          f: const ContactBirthday(month: 6, day: 3),
+          ContactField.company: 'B',
+        }),
+      )!;
+      expect(more.left, [f]);
+      expect(more.merge({ContactField.company: google})!.left, [f]);
     });
   });
 
@@ -197,6 +206,25 @@ void main() {
       expect(notes(m.google), isNull);
     });
 
+    test('a number held twice takes two of Outlook\'s places', () {
+      final m = merged(
+        {mobile: one, homes: ['+1 202 555 0122']},
+        {mobile: two, homes: ['+1 202 555 0122', '(202) 555-0122']},
+      );
+      expect(m.kept.single.place, works);
+      expect(m.graph.list(works), [two]);
+    });
+
+    test('a mobile one side alone has among its phones goes to the other '
+        'too', () {
+      final m = merged(
+        {mobile: one},
+        {mobile: two, homes: [two]},
+      );
+      expect(m.google.list(homes), [two]);
+      expect(m.graph.list(homes), [two]);
+    });
+
     test('an address in Other address, the second in the notes', () {
       final m = merged(
         {
@@ -243,6 +271,30 @@ void main() {
       );
       expect(m.graph[nick], isNull, reason: 'untouched');
       expect(notes(m.google), 'Other name: Bob Cole');
+      // Its title, suffix and how it is said are kept with it.
+      m = merged(
+        {f: name('Robert', 'Cole')},
+        {
+          f: ContactName.of(
+            given: 'Bob',
+            family: 'Cole',
+            prefix: 'Dr.',
+            suffix: 'Jr.',
+            phoneticFamily: 'Kohl',
+          ),
+        },
+      );
+      expect(m.google.text(nick), 'Dr. Bob Cole Jr.');
+      expect(notes(m.google), 'Other name, as said: Kohl');
+      // All but how it is said there already: no nickname of the same name.
+      m = merged(
+        {f: name('Ann', 'Cole')},
+        {
+          f: ContactName.of(given: 'Ann', family: 'Cole', phoneticGiven: 'An'),
+        },
+      );
+      expect(m.google[nick], isNull);
+      expect(notes(m.google), 'Other name, as said: An');
     });
 
     test('a job title and company on one line, the rest each on its own, '

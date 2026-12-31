@@ -2121,6 +2121,14 @@ class _LooksScreenState extends ConsumerState<_LooksScreen> {
     );
   }
 
+  /// The same, but none for a Merge given before the screen was opened:
+  /// what was picked then is not known here, and the suggestions may not
+  /// be it.
+  Map<ContactField, ContactPick> _picksShown(ContactSyncLook l) =>
+      l.answer == ContactSyncChoice.merge && !_gaveHere.containsKey(l.id)
+          ? const {}
+          : _picksOf(l);
+
   void _pick(ContactSyncLook l, ContactField f, ContactPick pick) =>
       setState(() {
         _picked[l.id] = (
@@ -2186,6 +2194,16 @@ class _LooksScreenState extends ConsumerState<_LooksScreen> {
       ContactSyncChoice.merge,
     );
     _readAgain();
+    final not = ready.length - taken.length;
+    if (not > 0 && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        duration: kBottomMessage,
+        content: Text(
+          '${_count(not, 'contact has', 'contacts have')} changed since, and '
+          '${not == 1 ? 'was' : 'were'} not merged. Look again.',
+        ),
+      ));
+    }
   }
 
   /// Each item's version, worked out once for each item as listed: a done
@@ -2359,7 +2377,7 @@ class _LooksScreenState extends ConsumerState<_LooksScreen> {
               done: !listed,
               doneWith: listed ? null : _doneWith(look),
               carrying: !listed && !_over.contains(look.id),
-              picks: _picksOf(look),
+              picks: _picksShown(look),
               onPick: (f, pick) => _pick(look, f, pick),
               onMerge: () => _merge(look),
               onAnswer: (choice, {candidateId}) => _act(
@@ -2728,6 +2746,9 @@ class _LookTile extends StatelessWidget {
 
   static String _valueOf(String? value) =>
       value == null || value.trim().isEmpty ? '(none)' : value;
+
+  static String _saidOrNone(String said, String value) =>
+      value.trim().isEmpty ? '$said(none)' : said;
 }
 
 /// The details to choose for Merge, each side's value a row to tap, and
@@ -2781,6 +2802,15 @@ class _MergePicks extends StatelessWidget {
           Text(_fieldLabel(f), style: theme.textTheme.labelMedium),
           for (final pick in {...draft.options(f), ..._sides})
             _row(context, f, pick, picked: showPicks && picks[f] == pick),
+        ],
+        for (final f in draft.left) ...[
+          const SizedBox(height: 6),
+          Text(
+            '${_fieldLabel(f)}, which cannot be merged',
+            style: theme.textTheme.labelMedium,
+          ),
+          for (final pick in _sides)
+            Text(_LookTile._saidOrNone(_said(f, pick), draft.shown(f, pick))),
         ],
         // Answered another way, it keeps its room, so that nothing under
         // it moves.

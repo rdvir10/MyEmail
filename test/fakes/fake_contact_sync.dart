@@ -235,12 +235,15 @@ class FakeContactSync implements ContactSyncService {
   /// What [mergeLooks] throws, as [allDifferingFailure].
   Object? mergeLooksFailure;
 
+  /// The items [mergeLooks] says it took; null: all it was given.
+  Set<int>? mergeLooksTakes;
+
   @override
   Future<Set<int>> mergeLooks(Map<int, ContactMergeAsk> looks) async {
     calls.add('mergeLooks');
     if (mergeLooksFailure case final failure?) throw failure;
     merges.add(looks);
-    return looks.keys.toSet();
+    return mergeLooksTakes ?? looks.keys.toSet();
   }
 
   @override

@@ -3386,6 +3386,13 @@ void main() {
         expect(find.byIcon(Icons.radio_button_checked), findsNothing);
       });
 
+      testWidgets('a Merge given before the screen was opened marks no '
+          'picks as its own', (tester) async {
+        await open(tester, [look(1, answer: ContactSyncChoice.merge)]);
+        expect(find.byIcon(Icons.radio_button_checked), findsNothing);
+        expect(find.textContaining('You chose Merge.'), findsOneWidget);
+      });
+
       testWidgets('refused, the contacts changed since: said, and read again',
           (tester) async {
         await open(tester, [look(1)]);
@@ -3468,9 +3475,15 @@ void main() {
         await tester.pumpAndSettle();
         expect(sync.merges, isEmpty);
         await tap(tester, 'contact-sync-all:merge');
+        sync.mergeLooksTakes = {1};
         await tap(tester, 'contact-sync-merge-all:now');
         expect(sync.merges.single.keys, {1, 2});
         expect(sync.count('backup'), 0);
+        expect(
+          find.text('1 contact has changed since, and was not merged. Look '
+              'again.'),
+          findsOneWidget,
+        );
       });
 
       testWidgets('fits a phone at large text', (tester) async {
