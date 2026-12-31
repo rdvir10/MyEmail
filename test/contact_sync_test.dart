@@ -9135,6 +9135,123 @@ void main() {
       }
     });
 
+    test('a name goes after the notes of the synced contact, which has a '
+        'nickname, and is no difference to choose; done again after a delete '
+        'that failed, nothing is added twice', () async {
+      final a = await spareAnn({
+        'displayName': 'Grandma',
+        'emailAddresses': [
+          {'address': 'ann@example.com', 'name': 'x'},
+        ],
+      }, given: 'Nan', surname: 'Miller');
+      h.graph.editFromOutlook(a.synced, {
+        'nickName': 'Annie',
+        'personalNotes': 'Two dogs',
+      });
+      await h.later();
+      var failed = false;
+      h.answer = (r) {
+        if (failed ||
+            !Harness.partsOf(r).any((p) => p['method'] == 'DELETE')) {
+          return null;
+        }
+        failed = true;
+        return http.Response('{"error":{"code":"generalException"}}', 400);
+      };
+      await h.sync.answerMatches(ask(await only()));
+      await h.sync.syncNow();
+      final status = await h.later();
+      expect(failed, isTrue);
+      expect(h.graph.contact(a.spare), isNull);
+      expect(status.copies.differing, isEmpty);
+      final kept = h.graph.contact(a.synced)!;
+      expect(kept['nickName'], 'Annie');
+      expect(
+        kept['personalNotes'],
+        'Two dogs\nOther name: Nan Miller\nOther name: Grandma',
+      );
+    });
+
+    test('kept after an answer under Duplicates too', () async {
+      final a = await spareAnn({
+        'personalNotes': 'Likes golf',
+        'nickName': 'Nana',
+        'emailAddresses': [
+          {'address': 'ann@example.com', 'name': 'x'},
+        ],
+      }, given: 'Nan', surname: 'Miller');
+      h.graph.editFromOutlook(a.synced, {
+        'nickName': 'Nana',
+        'personalNotes': 'Two dogs',
+      });
+      await h.later();
+      await h.sync.answerMatches(ask(await only()));
+      await h.sync.syncNow();
+      final listed = (await h.status()).copies.differing.single;
+      // What he chooses between is shown.
+      expect(
+        [for (final c in listed.copies) c.details.single.value],
+        ['Two dogs', 'Likes golf'],
+      );
+      await h.sync.answerCopies(a.synced, a.synced, listed.version);
+      await h.sync.syncNow();
+      expect(h.graph.contact(a.spare), isNull);
+      expect(
+        h.graph.contact(a.synced)!['personalNotes'],
+        'Two dogs\nOther name: Nan Miller',
+      );
+    });
+
+    test('a copy Ron left stays at a later merge, though a spare settled '
+        'what differed', () async {
+      h.google.seed(person('Ann', 'Cole', email: 'ann@example.com'));
+      for (final notes in ['Two dogs', 'Likes golf']) {
+        h.graph.seed({
+          ...outlook('Ann', 'Cole', email: 'ann@example.com'),
+          'personalNotes': notes,
+        });
+      }
+      await h.firstSync();
+      await h.sync.mergeCopies();
+      await h.sync.syncNow();
+      final listed = (await h.status()).copies.differing.single;
+      final left = listed.copies.singleWhere((c) => !c.synced).key;
+      await h.sync.answerCopies(listed.key, null, listed.version);
+      await h.sync.syncNow();
+      final spare = h.graph.seed({
+        ...outlook('Ann', 'Cole'),
+        'personalNotes': 'Two dogs\nLikes golf',
+      });
+      await h.later();
+      await h.sync.answerMatches(ask(await only()));
+      await h.sync.syncNow();
+      expect(h.graph.contact(spare), isNull);
+      // Bo's copies, merged when Ron asks: Ann's stays.
+      h.google.seed(person('Bo', 'Dale', email: 'bo@example.com'));
+      final bo = [
+        for (var i = 0; i < 2; i++)
+          h.graph.seed(outlook('Bo', 'Dale', email: 'bo@example.com')),
+      ];
+      await h.later();
+      await h.sync.mergeCopies();
+      await h.sync.syncNow();
+      expect(bo.where((id) => h.graph.contact(id) != null), hasLength(1));
+      expect(h.graph.contact(left), isNotNull);
+      expect((await h.status()).copies.differing, isEmpty);
+    });
+
+    test('the synced contact deleted as the spare is approved: asked again, '
+        'never left waiting', () async {
+      final a = await spareAnn({'jobTitle': 'Buyer'});
+      final look = await only();
+      h.graph.deleteFromOutlook(a.synced);
+      await h.sync.answerMatches(ask(look));
+      await h.sync.syncNow();
+      final status = await h.later();
+      expect(h.graph.contact(a.spare), isNotNull);
+      expect(status.needsALook.where((l) => l.answer != null), isEmpty);
+    });
+
     test('one Hadco will not give keeps no other waiting', () async {
       final a = await spareAnn({'jobTitle': 'Buyer'});
       h.google.seed(person('Bo', 'Dale', email: 'bo@example.com'));

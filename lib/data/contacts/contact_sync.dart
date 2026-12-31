@@ -657,6 +657,7 @@ class ContactSync implements ContactSyncService {
                 spare: _baseOf(graph[r.graphId]?.graphBase),
                 syncedDetails: _baseOf(pairOf.graphBase),
                 google: _baseOf(pairOf.googleBase),
+                candidates: [for (final c in look.candidates) c.id],
               )
             : null;
         await _queueReview(
@@ -1052,6 +1053,7 @@ class ContactSync implements ContactSyncService {
       Object? fields,
       Object? value,
       Object? spare,
+      List<String> candidates = const [],
     }) => {
       'kind': kind.name,
       'googleName': ?googleName,
@@ -1059,6 +1061,7 @@ class ContactSync implements ContactSyncService {
       'fields': ?fields,
       'value': ?value,
       'spare': ?spare,
+      if (candidates.isNotEmpty) 'candidates': candidates,
     };
 
     final Map<String, Object?>? queued;
@@ -1079,6 +1082,7 @@ class ContactSync implements ContactSyncService {
           googleName: subjectGoogle ? g : candidate,
           graphId: subjectGoogle ? candidate : h,
           spare: spare?.toJson(),
+          candidates: subjectGoogle ? const [] : candidates,
         );
       case ContactSyncChoice.copyAnyway:
         // Only the subject: a candidate copied too would be a second copy
@@ -2355,6 +2359,11 @@ class _Run {
       value: value is Map ? value.cast<String, Object?>() : null,
       merge: merge,
       spare: ContactSpare.fromJson(json['spare']),
+      candidates: [
+        if (json['candidates'] case final List ids)
+          for (final id in ids)
+            if (id is String) id,
+      ],
     );
   }
 
@@ -4002,7 +4011,7 @@ class _Run {
     };
     // The spare copies Ron named, by the synced copy each is of: this run's
     // and those an earlier run did not reach.
-    final spare = stored.sparesDue(plan.spares);
+    final spare = stored.sparesDue(plan.spares, asked: asked != null);
     if (asked == null && answered.isEmpty && spare.isEmpty) return;
     final watch = Stopwatch()..start();
     final rows = await store.links(pairId);
@@ -4884,11 +4893,14 @@ class _Copies {
   /// Those of [spares] a run merges by itself, by their synced contact: not
   /// one listed as differing, or left, which waits for Ron, nor one the
   /// last [quietAfter] runs could not merge, which the merge of all copies
-  /// still tries, and counts.
-  Map<String, Set<String>> sparesDue(Map<String, ContactSpare> spares) {
+  /// still tries ([asked]), and counts.
+  Map<String, Set<String>> sparesDue(
+    Map<String, ContactSpare> spares, {
+    required bool asked,
+  }) {
     final due = <String, Set<String>>{};
     for (final MapEntry(key: id, value: s) in spares.entries) {
-      if (s.left || s.tries >= quietAfter) continue;
+      if (s.left || (!asked && s.tries >= quietAfter)) continue;
       if (listed(s.synced) case final l? when copyKeys(l).contains(id)) {
         continue;
       }
@@ -4908,6 +4920,21 @@ class _Copies {
       m['fingerprint'] is String ? m['fingerprint']! as String : null,
     final String f => f,
     _ => null,
+  };
+
+  /// Whether a leave ([leftAs]) stands though nothing differs any more: a
+  /// spare copy Ron named has been merged beside it since, by itself, which
+  /// may have settled what differed.
+  static bool standsSettled(Object leftAs) =>
+      leftAs is Map && leftAs['stands'] == true;
+
+  /// [leftAs], standing so.
+  static Map<String, Object?> standing(Object leftAs) => {
+    if (leftAs is Map)
+      ...leftAs.cast<String, Object?>()
+    else
+      'fingerprint': leftAs,
+    'stands': true,
   };
 
   /// Whether a [listing] showed a photo among what differed: one 3.22.0
@@ -5577,7 +5604,7 @@ class _CopiesStep {
         // The differences as they are now (a photo never one of them), of
         // the copies he was shown: a spare copy he named since is merged by
         // itself, and none of them.
-        final now = cp.mergeCopies(
+        final differ = cp.mergeCopies(
           cp.OutlookCopy(id: key, json: synced),
           [
             for (final id in copies)
@@ -5585,7 +5612,8 @@ class _CopiesStep {
           ],
           sure: sure,
           norm: run.norm,
-        ).fingerprint;
+        );
+        final now = differ.fingerprint;
         if (leaving) {
           // The spare copies he was shown there are left with them.
           _sparesLeft.addAll(
@@ -5597,7 +5625,9 @@ class _CopiesStep {
           _personDone();
           continue;
         }
-        if (_Copies.leaveFingerprint(leftAs) == now) {
+        if (_Copies.leaveFingerprint(leftAs) == now ||
+            (_Copies.standsSettled(leftAs) &&
+                differ.outcome != cp.CopiesOutcome.differs)) {
           _personDone();
           continue;
         }
@@ -5719,6 +5749,8 @@ class _CopiesStep {
       _listed.remove(key);
       _unleft.add(key);
       _left.remove(key);
+    } else if (seen.left[key] case final leftAs?) {
+      _left[key] = _Copies.standing(leftAs);
     }
     if (_queued.values.fold(0, (n, c) => n + c.length) + copies.length >
         GraphContactsApi.batchLimit) {

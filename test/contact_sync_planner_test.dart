@@ -4688,6 +4688,34 @@ void main() {
         }
       });
 
+      test('asked again, it names every match its item did', () {
+        final zoe = person(given: 'Zoe', family: 'Park');
+        final plan = run(
+          google: [g('people/c1', zoe), g('people/c2', ann)],
+          graph: [h('H1', ann), h('H2', other)],
+          links: [
+            link(1, 'people/c1', 'H1', base: ann),
+            link(3, 'people/c2', 'H3', base: ann),
+            waiting(2, graph: 'H2'),
+          ],
+          answers: [
+            ContactAnswer(
+              ContactAnswerKind.samePerson,
+              googleName: 'people/c1',
+              graphId: 'H2',
+              spare: ofAnn,
+              candidates: const ['people/c1', 'people/c2'],
+            ),
+          ],
+        );
+        expect(
+          plan.reviews
+              .singleWhere((r) => r.kind == ContactReviewKind.newContact)
+              .candidates,
+          ['people/c1', 'people/c2'],
+        );
+      });
+
       test('a Gmail contact is held as a copy: nothing in Gmail is merged',
           () {
         final plan = run(
@@ -4745,8 +4773,8 @@ void main() {
         ContactHeldReason.changeBrake,
         ContactHeldReason.movedOut,
       ]) {
-        test('the pair held (${reason.name}): it keeps its pair, and the '
-            'answer waits, or is asked again', () {
+        test('the pair held (${reason.name}): it keeps its pair, and Ron is '
+            'asked again', () {
           ContactSyncPlan plan(ContactSpare? spare) => run(
             google: [g('people/c1', ann)],
             graph: [
@@ -4766,12 +4794,15 @@ void main() {
             ],
             answers: [same('people/c1', 'H2', spare: spare)],
           );
-          for (final (spare, outcome) in [
-            (ofAnn, ContactAnswerOutcome.waiting),
-            (null, ContactAnswerOutcome.dropped),
-          ]) {
+          for (final spare in [ofAnn, null]) {
             final p = plan(spare);
-            expect(p.answers.single, outcome);
+            expect(p.answers.single, ContactAnswerOutcome.dropped);
+            expect(
+              p.reviews
+                  .singleWhere((r) => r.kind == ContactReviewKind.newContact)
+                  .candidates,
+              ['people/c1'],
+            );
             expect(byGoogle(p, 'people/c1')?.graphId ?? 'H1', 'H1');
             expect(p.links.any((l) => l.alsoRemove.contains(1)), isFalse);
           }

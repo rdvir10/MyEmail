@@ -252,6 +252,7 @@ class ContactAnswer {
     this.value,
     this.merge,
     this.spare,
+    this.candidates = const [],
     this.side,
     this.held,
   });
@@ -272,6 +273,10 @@ class ContactAnswer {
   /// as a spare copy of a synced one, to be deleted once merged. Without
   /// it, none is ever taken as one.
   final ContactSpare? spare;
+
+  /// For [ContactAnswerKind.samePerson]: every contact its item said the
+  /// new one may be, to ask about again.
+  final List<String> candidates;
   final ContactSide? side;
 
   /// For a brake's answer (Delete them, Don't delete them, Apply them,
@@ -294,6 +299,7 @@ class ContactSpare {
     this.spareName,
     this.syncedName,
     this.googleName,
+    this.candidates = const [],
     this.left = false,
     this.tries = 0,
   });
@@ -303,11 +309,13 @@ class ContactSpare {
     required SyncedContact spare,
     required SyncedContact syncedDetails,
     required SyncedContact google,
+    List<String> candidates = const [],
   }) => ContactSpare(
     synced: synced,
     spareName: nameOf(spare),
     syncedName: nameOf(syncedDetails),
     googleName: nameOf(google),
+    candidates: candidates,
   );
 
   static ContactSpare? fromJson(Object? json) {
@@ -318,6 +326,11 @@ class ContactSpare {
       spareName: text('spareName'),
       syncedName: text('syncedName'),
       googleName: text('googleName'),
+      candidates: [
+        if (json['candidates'] case final List ids)
+          for (final id in ids)
+            if (id is String) id,
+      ],
       left: json['left'] == true,
       tries: json['tries'] is int ? json['tries']! as int : 0,
     );
@@ -330,6 +343,9 @@ class ContactSpare {
   final String? spareName;
   final String? syncedName;
   final String? googleName;
+
+  /// Every Gmail contact its item said it may be, to ask about again.
+  final List<String> candidates;
 
   /// Ron chose to leave it once its details were found to differ: no run
   /// merges it by itself again.
@@ -347,6 +363,7 @@ class ContactSpare {
     spareName: spareName,
     syncedName: syncedName,
     googleName: googleName,
+    candidates: candidates,
     left: left ?? this.left,
     tries: tries ?? this.tries,
   );
@@ -356,6 +373,7 @@ class ContactSpare {
     'spareName': ?spareName,
     'syncedName': ?syncedName,
     'googleName': ?googleName,
+    if (candidates.isNotEmpty) 'candidates': candidates,
     if (left) 'left': true,
     if (tries > 0) 'tries': tries,
   };
@@ -3140,7 +3158,13 @@ class _Planner {
           if (row == null ||
               (row.state == ContactLinkState.held &&
                   row.reason == ContactHeldReason.waiting)) {
-            _review(ContactSide.graph, h, row, [g], reason);
+            _review(
+              ContactSide.graph,
+              h,
+              row,
+              _stillThere(g, answer.candidates),
+              reason,
+            );
             row?.done = true;
           }
           return dropped;
@@ -3159,7 +3183,10 @@ class _Planner {
           if (rg.state != ContactLinkState.paired ||
               _isGone(ContactSide.graph, synced) ||
               _movedOut(ContactSide.graph, synced)) {
-            return waiting;
+            // Its pair is held, or the synced contact has gone: waiting,
+            // the item could not be answered otherwise, for as long as that
+            // lasts.
+            return askAgain(ContactReviewReason.matchHeld);
           }
           // So he is where one has another name since he was shown them.
           if (!_stillNamed(h, spare, g)) {
@@ -4259,6 +4286,14 @@ class _Planner {
   /// The spare copies Ron named ([ContactSyncPlan.spares]).
   final spares = <String, ContactSpare>{};
 
+  /// The Gmail contacts an item asked again is about: [picked], and the
+  /// others it named ([candidates]) that are still there.
+  List<String> _stillThere(String picked, List<String> candidates) => {
+    for (final c in candidates.map(_newName))
+      if (c == picked || _googleAlive(c)) c,
+    picked,
+  }.toList();
+
   /// Whether the Outlook contact [id], the synced one [spare] says it is a
   /// copy of, and that one's Gmail contact [google] are all called what
   /// they were as Ron was shown them.
@@ -4289,9 +4324,13 @@ class _Planner {
         continue;
       }
       if (!_stillNamed(id, spare, to.googleName!)) {
-        _review(ContactSide.graph, id, row, [
-          to.googleName!,
-        ], ContactReviewReason.namesDisagree);
+        _review(
+          ContactSide.graph,
+          id,
+          row,
+          _stillThere(to.googleName!, spare.candidates),
+          ContactReviewReason.namesDisagree,
+        );
         row.done = true;
         continue;
       }

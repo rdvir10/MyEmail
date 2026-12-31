@@ -250,8 +250,7 @@ CopiesMerge mergeCopies(
   final ids = {kept.id};
   final copies = [
     for (final c in others)
-      if (ids.add(c.id))
-        sure.contains(c.id) ? _named(_lifted(c), kept) : _lifted(c),
+      if (ids.add(c.id)) _lifted(c),
   ];
   final merger = _Merger(_lifted(kept), copies, norm, sure)..run();
   final chosen = keep == kept.id
@@ -260,11 +259,13 @@ CopiesMerge mergeCopies(
   return merger.result(chosen, keepsPhoto: keepsPhoto);
 }
 
-/// [c], a copy because Ron said so, with each name of its the synced copy
-/// [kept] does not hold kept as its nickname, or where it has one, as a
-/// line in its notes: the name parts are not compared, nor what it is shown
-/// under, and either would go with the copy.
-OutlookCopy _named(OutlookCopy c, OutlookCopy kept) {
+/// How a name of a copy's is kept in the synced copy's notes.
+const _otherName = 'Other name: ';
+
+/// The names of [c], a copy because Ron said so, that the synced copy
+/// [kept] does not hold: the name parts are not compared, nor what it is
+/// shown under, and either would go with the copy.
+List<String> _otherNames(OutlookCopy c, OutlookCopy kept) {
   List<String> words(Object? s) => [
     for (final w in (s is String ? s : '').toLowerCase().split(
       RegExp(r'[^\p{L}\p{N}\p{M}]+', unicode: true),
@@ -288,6 +289,11 @@ OutlookCopy _named(OutlookCopy c, OutlookCopy kept) {
   final mine = [
     nameOf(kept),
     for (final p in ['displayName', 'nickName', 'companyName']) kept.json[p],
+    // One an earlier merge kept there.
+    if (kept.json['personalNotes'] case final String notes)
+      for (final line in notes.split(RegExp(r'\r?\n')))
+        if (line.trim().startsWith(_otherName))
+          line.trim().substring(_otherName.length),
   ].map((s) => ' ${words(s).join(' ')} ').toList();
   bool said(String name) {
     final all = words(name);
@@ -321,26 +327,7 @@ OutlookCopy _named(OutlookCopy c, OutlookCopy kept) {
       when words(shown).any((w) => !known.contains(w)) && !address(shown)) {
     names.add(shown.trim());
   }
-  if (names.isEmpty) return c;
-
-  final nick = c.json['nickName'];
-  final asNick = nick is! String || nick.trim().isEmpty
-      ? names.removeAt(0)
-      : null;
-  final notes = c.json['personalNotes'];
-  return OutlookCopy(
-    id: c.id,
-    json: {
-      ...c.json,
-      'nickName': ?asNick,
-      if (names.isNotEmpty)
-        'personalNotes': [
-          if (notes is String && notes.trim().isNotEmpty) notes,
-          for (final name in names) 'Other name: $name',
-        ].join('\n'),
-    },
-    photo: c.photo,
-  );
+  return names;
 }
 
 /// [c] with each detail only Outlook keeps that it was read with (among
@@ -702,6 +689,7 @@ class _Merger {
       }
       photoFrom = chosen.id;
     }
+    if (differences.isEmpty) _keepNames();
     // The details only Outlook keeps go as Graph takes them: extended
     // properties, by their ids, after any other extended property Ron's
     // answer took (Other details), never in its place: written together,
@@ -735,6 +723,34 @@ class _Merger {
       differences: List.unmodifiable(differences),
       fingerprint: fingerprint,
     );
+  }
+
+  /// The names of the copies Ron named that the synced copy does not hold,
+  /// kept on it once the rest is settled: the first as its nickname, where
+  /// neither it nor a copy gives it one, the others as lines after its
+  /// notes. Never compared: there is no choice to make of them.
+  void _keepNames() {
+    final names = <String>{
+      for (final c in others)
+        if (sure.contains(c.id)) ..._otherNames(c, kept),
+    }.toList();
+    if (names.isEmpty) return;
+    bool none(Object? v) => _string(v)?.trim().isEmpty ?? true;
+    if (none(patch['nickName']) && none(kept.json['nickName'])) {
+      final name = names.removeAt(0);
+      patch['nickName'] = name;
+      adds.add(CopiesDetail(label: 'Nickname', value: name));
+    }
+    if (names.isEmpty) return;
+    final notes = patch.containsKey('personalNotes')
+        ? patch['personalNotes']
+        : kept.json['personalNotes'];
+    final lines = [for (final name in names) '$_otherName$name'];
+    patch['personalNotes'] = [
+      if (!none(notes)) _string(notes)!.trimRight(),
+      ...lines,
+    ].join('\n');
+    adds.add(CopiesDetail(label: 'Notes', value: lines.join(', ')));
   }
 
   String? _phoneKey(String? s) =>
