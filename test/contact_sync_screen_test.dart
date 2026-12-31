@@ -3095,6 +3095,15 @@ void main() {
       double top(WidgetTester tester, Finder f) => tester.getTopLeft(f).dy;
       Finder look(int id) => button('contact-sync-look:$id');
       final box = button('contact-sync-all');
+      final namesText = button('contact-sync-all-names');
+      TextSpan span(WidgetTester tester) =>
+          tester.widget<Text>(namesText).textSpan! as TextSpan;
+      String names(WidgetTester tester) =>
+          span(tester).toPlainText(includeSemanticsLabels: false);
+      List<String?> struck(WidgetTester tester) => [
+            for (final s in span(tester).children!.cast<TextSpan>())
+              if (s.style?.decoration == TextDecoration.lineThrough) s.text,
+          ];
 
       testWidgets('with fewer than two left, it stays, its buttons off',
           (tester) async {
@@ -3164,6 +3173,95 @@ void main() {
         expect(find.text('All 2 pairs whose details differ'), findsOneWidget);
         expect(top(tester, look(9)), first, reason: 'nothing moved');
         expect(top(tester, box), greaterThan(top(tester, look(2))));
+        expect(names(tester), 'Person 1 \u00b7 Person 2');
+
+        // Under the list it names one that comes later too.
+        sync.set(synced(looks: [for (var id = 1; id <= 3; id++) differs(id)]));
+        await tester.pumpAndSettle();
+        expect(names(tester), 'Person 1 \u00b7 Person 2 \u00b7 Person 3');
+      });
+
+      testWidgets('it names its pairs, which come first in the list',
+          (tester) async {
+        ContactSyncLook other(int id) => ContactSyncLook(
+              id: id,
+              kind: ContactReviewKind.newContact,
+              reason: ContactReviewReason.sameName,
+              side: ContactSide.google,
+              title: 'New $id',
+              choices: const [ContactSyncChoice.leaveOut],
+            );
+        sync = FakeContactSync(status: synced(looks: [
+          other(1),
+          differs(2, answer: ContactSyncChoice.useGraph),
+          differs(3),
+          other(4),
+          differs(5),
+        ]));
+        engine = _Engine(sync, const [gmail, hadco]);
+        await pumpScreen(tester);
+        await tester.tap(find.text('Needs a look (5)'));
+        await tester.pumpAndSettle();
+        expect(names(tester), 'Person 3 \u00b7 Person 5');
+        final tops = [
+          top(tester, box),
+          for (final id in [3, 5, 2, 1, 4]) top(tester, look(id)),
+        ];
+        expect(tops, [...tops]..sort());
+        expect(tops.toSet(), hasLength(6));
+
+        // One answered is struck through where it stands, and one listed
+        // since is counted: the box keeps its size, the list its order.
+        sync.set(synced(looks: [
+          other(1),
+          differs(3, answer: ContactSyncChoice.useGoogle),
+          other(4),
+          differs(5),
+          differs(6),
+        ]));
+        await tester.pumpAndSettle();
+        expect(names(tester), 'Person 3 \u00b7 Person 5');
+        expect(struck(tester), ['Person 3']);
+        expect(
+          tester.widget<Text>(namesText).semanticsLabel,
+          'Person 5',
+        );
+        expect(
+          find.text('One answer for these and 1 more in the list.'),
+          findsOneWidget,
+        );
+        expect(top(tester, look(3)), tops[1], reason: 'nothing moved');
+        expect(top(tester, look(6)), greaterThan(top(tester, look(4))));
+
+        // Put back, its write refused: to be answered again.
+        sync.set(synced(looks: [other(1), other(4), differs(5), differs(6)]));
+        await tester.pumpAndSettle();
+        expect(struck(tester), ['Person 3']);
+        sync.set(synced(looks: [
+          other(1),
+          differs(3),
+          other(4),
+          differs(5),
+          differs(6),
+        ]));
+        await tester.pumpAndSettle();
+        expect(struck(tester), isEmpty);
+      });
+
+      testWidgets('of dozens it names twenty, and counts the rest',
+          (tester) async {
+        sync = FakeContactSync(status: synced(looks: [
+          for (var id = 1; id <= 24; id++) differs(id),
+        ]));
+        engine = _Engine(sync, const [gmail, hadco]);
+        await pumpScreen(tester);
+        await tester.tap(find.text('Needs a look (24)'));
+        await tester.pumpAndSettle();
+        expect(names(tester), endsWith('Person 19 \u00b7 Person 20'));
+        expect(
+          find.text('One answer for these and 4 more in the list.'),
+          findsOneWidget,
+        );
       });
     });
 

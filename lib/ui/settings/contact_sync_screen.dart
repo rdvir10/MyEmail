@@ -2134,18 +2134,43 @@ class _LooksScreenState extends ConsumerState<_LooksScreen> {
   /// moves nothing up either.
   bool _boxShown = false;
 
+  /// The pairs the box names, by id, [_maxNamed] at most. Above the items
+  /// they are those it first showed with, one answered since struck
+  /// through and one listed since only counted: a line of names more or
+  /// less would move everything under it.
+  final List<int> _named = [];
+
+  /// Dozens of names would push the box's own buttons off the screen; the
+  /// rest are counted, and stand first in the list.
+  static const _maxNamed = 20;
+
   ContactSyncService get _sync => ref.read(mailEngineProvider).contactSync;
 
   void _readAgain() {
     if (mounted) ref.invalidate(contactSyncStatusProvider);
   }
 
+  /// A pair whose details differ, with no answer yet: one the box answers.
+  static bool _waitsDiffering(ContactSyncLook l) =>
+      l.kind == ContactReviewKind.differing && l.answer == null;
+
   List<({ContactSyncLook look, bool listed})> _shown(
     List<ContactSyncLook> looks, {
     required ContactSyncStatus? status,
   }) {
     final listed = {for (final l in looks) l.id: l};
-    for (final l in looks) {
+    // With nothing shown yet to be moved, the pairs whose details differ
+    // come first, right under their box: those it answers, then those
+    // already answered.
+    final arriving = _order.isNotEmpty
+        ? looks
+        : [
+            ...looks.where(_waitsDiffering),
+            ...looks.where((l) =>
+                l.kind == ContactReviewKind.differing && l.answer != null),
+            ...looks.where((l) => l.kind != ContactReviewKind.differing),
+          ];
+    for (final l in arriving) {
       if (!_seen.containsKey(l.id)) {
         _order.add(l.id);
       } else if (!_listedLast.contains(l.id)) {
@@ -2202,13 +2227,20 @@ class _LooksScreenState extends ConsumerState<_LooksScreen> {
     final shown = _shown(looks, status: status);
     final differing = [
       for (final l in looks)
-        if (l.kind == ContactReviewKind.differing && l.answer == null) l,
+        if (_waitsDiffering(l)) l,
     ];
     if (status != null) _boxOnTop ??= differing.length > 1;
     if (differing.length > 1) _boxShown = true;
+    if (_boxShown && (_named.isEmpty || !(_boxOnTop ?? false))) {
+      _named.addAll([
+        for (final l in differing)
+          if (!_named.contains(l.id)) l.id,
+      ].take(_maxNamed - _named.length));
+    }
     final box = _boxShown
         ? _AllDiffering(
             looks: differing,
+            named: [for (final id in _named) ?_seen[id]],
             graphName: graphName,
             onAnswer: (c, named) => _act(
               context,
@@ -2268,6 +2300,7 @@ class _LooksScreenState extends ConsumerState<_LooksScreen> {
 class _AllDiffering extends StatelessWidget {
   const _AllDiffering({
     required this.looks,
+    required this.named,
     required this.graphName,
     required this.onAnswer,
   });
@@ -2275,6 +2308,9 @@ class _AllDiffering extends StatelessWidget {
   /// The pairs it answers: those shown whose details differ, with no
   /// answer yet.
   final List<ContactSyncLook> looks;
+
+  /// The pairs it names, those answered since among them, struck through.
+  final List<ContactSyncLook> named;
   final String graphName;
 
   /// The answer, for [looks] as they were when it was tapped: each one's
@@ -2326,6 +2362,12 @@ class _AllDiffering extends StatelessWidget {
     // With fewer than two left the box stays, the same size, its buttons
     // off: the screen keeps it in its place until it is left.
     final open = looks.length > 1;
+    final waiting = {for (final l in looks) l.id};
+    final waitingNamed = [
+      for (final l in named)
+        if (waiting.contains(l.id)) l,
+    ];
+    final more = looks.length - waitingNamed.length;
     return Container(
       key: const ValueKey('contact-sync-all'),
       margin: const EdgeInsets.fromLTRB(16, 8, 16, 12),
@@ -2344,9 +2386,35 @@ class _AllDiffering extends StatelessWidget {
             style: theme.textTheme.titleSmall,
           ),
           const SizedBox(height: 4),
+          Text.rich(
+            key: const ValueKey('contact-sync-all-names'),
+            TextSpan(
+              children: [
+                for (final (i, l) in named.indexed) ...[
+                  if (i > 0) const TextSpan(text: ' · '),
+                  TextSpan(
+                    text: _title(l.title),
+                    style: waiting.contains(l.id)
+                        ? null
+                        : TextStyle(
+                            color: theme.colorScheme.onSurfaceVariant,
+                            decoration: TextDecoration.lineThrough,
+                          ),
+                  ),
+                ],
+              ],
+            ),
+            // Struck through is not read out: only those still to answer.
+            semanticsLabel: [
+              for (final l in waitingNamed) _title(l.title),
+            ].join(', '),
+          ),
+          const SizedBox(height: 4),
           Text(
             open
-                ? 'One answer for every one of them at once.'
+                ? more > 0
+                    ? 'One answer for these and $more more in the list.'
+                    : 'One answer for every one of them at once.'
                 : looks.isEmpty
                     ? 'Nothing left to answer for all.'
                     : 'Only one is left: answer it with its own buttons.',
