@@ -2567,6 +2567,37 @@ void main() {
         expect(h.contactWrites, isEmpty);
       });
 
+      test('Google refusing notes that were not asked about: they are then, '
+          'and one side\'s settle it', () async {
+        final ann = h.google.seed({
+          ...person('Ann', 'Lee', email: 'a@example.com', company: 'Acme'),
+          'biographies': [
+            {'value': 'Same', 'contentType': 'TEXT_PLAIN'},
+          ],
+        });
+        final annH = h.graph.seed({
+          ...outlook('Ann', 'Lee', email: 'a@example.com', company: 'Bolt'),
+          'personalNotes': 'Same',
+        });
+        await h.firstSync();
+        final look = (await h.status()).needsALook.single;
+        expect(look.fields, [ContactField.company]);
+        h.google.refuse = (p) => '${p['biographies']}'.contains('Also');
+        var status = await merge(look, {
+          ContactField.company: ContactPick.google,
+        });
+        expect(h.graph.contact(annH)!['personalNotes'], 'Same\nAlso: Bolt');
+        expect(gNotes(ann), 'Same');
+        final back = status.needsALook.firstWhere(
+          (l) => l.kind == ContactReviewKind.differing,
+        );
+        expect(back.merge!.fields, [ContactField.notes]);
+        status = await merge(back, {ContactField.notes: ContactPick.google});
+        expect(status.needsALook, isEmpty);
+        expect(h.graph.contact(annH)!['personalNotes'], 'Same');
+        expect(companyOf(h.graph.contact(annH)), 'Acme');
+      });
+
       test('Outlook changing again at every write: given up, it is asked '
           'again, and nothing is half known', () async {
         final (:ann, :annH, :look) = await annDiffering();
@@ -2629,7 +2660,17 @@ void main() {
         );
         final now = (await h.status()).needsALook.single;
         expect(now.merge!.left, [ContactField.birthday]);
-        final status = await merge(now);
+        // Refused, the rest is asked about again beside it.
+        h.graph.refuse = (c) => '${c['personalNotes']}'.length > 30;
+        var status = await merge(now);
+        final back = status.needsALook.firstWhere(
+          (l) => l.kind == ContactReviewKind.differing,
+        );
+        expect(back.fields, unorderedEquals(now.fields));
+        expect(back.merge!.fields, now.merge!.fields);
+        expect(back.merge!.left, [ContactField.birthday]);
+        h.graph.refuse = null;
+        status = await merge(back);
         expectMerged(ann, annH);
         final left = status.needsALook.single;
         expect(left.fields, [ContactField.birthday]);
@@ -3715,6 +3756,9 @@ void main() {
       final look = status.needsALook.single;
       expect(look.kind, ContactReviewKind.differing);
       expect(look.fields, [ContactField.company]);
+      // The sync made it just now: that is no edit of a person's.
+      final item = (await h.store.reviews((await h.pair()).pairId)).single;
+      expect((jsonDecode(item.data) as Map)['edited'], isEmpty);
     });
 
     test('a contact Ron made again and the sync copied is Already back: '

@@ -902,7 +902,8 @@ class ContactPairSettings {
   );
 
   /// The same, with the edit times of the sides read again, and what the
-  /// Gmail side read again holds that the sync cannot read.
+  /// Gmail side read again holds that the sync cannot read. A new pair's
+  /// time not known stays so: the sync may have written that contact.
   ContactPairSettings _read({
     DateTime? googleUpdatedAt,
     DateTime? graphUpdatedAt,
@@ -911,8 +912,12 @@ class ContactPairSettings {
     normaliser: normaliser,
     googleBase: googleBase,
     graphBase: graphBase,
-    googleUpdatedAt: googleUpdatedAt ?? this.googleUpdatedAt,
-    graphUpdatedAt: graphUpdatedAt ?? this.graphUpdatedAt,
+    googleUpdatedAt: newPair && this.googleUpdatedAt == null
+        ? null
+        : googleUpdatedAt ?? this.googleUpdatedAt,
+    graphUpdatedAt: newPair && this.graphUpdatedAt == null
+        ? null
+        : graphUpdatedAt ?? this.graphUpdatedAt,
     newPair: newPair,
     firstSync: firstSync,
     copyBack: copyBack,
@@ -2232,6 +2237,9 @@ class _Row {
   /// Planned this run: later steps leave it alone.
   bool done = false;
 
+  /// The details an answer of Ron's about it, planned this run, settles.
+  Set<ContactField> answered = const {};
+
   /// A held row whose one contact goes through the new-contact rules
   /// again (a refused contact that changed, or Retry).
   bool reopened = false;
@@ -3050,9 +3058,29 @@ class _Planner {
           ContactAnswerKind.merge:
         final row = g != null ? googleRow[g] : graphRow[h];
         if (row == null) return dropped;
+        // The details it is about; none named, any of them.
+        final about = switch (answer.kind) {
+          ContactAnswerKind.merge => {...?answer.merge?.differing},
+          ContactAnswerKind.useValue => {
+            for (final f in ContactField.values)
+              if (SyncedContact.fromJson(answer.value)[f] != null) f,
+          },
+          _ => answer.fields.isEmpty
+              ? ContactField.values.toSet()
+              : answer.fields,
+        };
         // Another answer about the pair is carried out by this run: this
-        // one waits for the next, and is not lost with its item.
-        if (row.done) return waiting;
+        // one waits for the next, and is not lost with its item. Not where
+        // both are about one detail: the answers still listed come before
+        // those an earlier run left, so the later of the two would be the
+        // older. A Merge looks at the contacts again before it writes.
+        if (row.done) {
+          return answer.kind == ContactAnswerKind.merge ||
+                  !row.answered.any(about.contains)
+              ? waiting
+              : dropped;
+        }
+        row.answered = about;
         final bothIds = row.googleName != null && row.graphId != null;
         // Held as refused, with both its contacts: only an answer can end
         // it (Retry sends the change refused again), so it is carried out
@@ -3736,6 +3764,12 @@ class _Planner {
     _add(made.plan, made.reviews);
   }
 
+  /// When a contact now paired anew was last edited, [at], which only what
+  /// Merge suggests goes by, a new pair having no clash. Not known for one
+  /// that [row] had paired before: its last edit may be the sync's own.
+  static DateTime? _editOf(_Row? row, DateTime? at) =>
+      row?.input.googleName != null && row?.input.graphId != null ? null : at;
+
   /// Two contacts paired this run, merged without overwriting.
   void _pairNew(
     String g,
@@ -3749,15 +3783,8 @@ class _Planner {
     final made = _comparePair(
       settings: ContactPairSettings(
         normaliser: norm,
-        // Only for what Merge suggests, a new pair having no clash: not
-        // that of a contact paired before, whose last edit may be the
-        // sync's own.
-        googleUpdatedAt: googleRow[g]?.state == ContactLinkState.paired
-            ? null
-            : gc?.updatedAt,
-        graphUpdatedAt: graphRow[h]?.state == ContactLinkState.paired
-            ? null
-            : hc?.updatedAt,
+        googleUpdatedAt: _editOf(googleRow[g], gc?.updatedAt),
+        graphUpdatedAt: _editOf(graphRow[h], hc?.updatedAt),
         newPair: true,
         googleKeeps: _googleKeeps(g),
       ),

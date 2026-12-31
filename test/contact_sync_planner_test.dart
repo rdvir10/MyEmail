@@ -4623,6 +4623,47 @@ void main() {
       expect(both.graphWrite!.target.text(ContactField.company), 'Lost');
     });
 
+    test('two answers about one pair: the second waits, unless both are '
+        'about one detail', () {
+      final base = person(
+        given: 'Ann',
+        family: 'Cole',
+        more: {ContactField.company: 'A', ContactField.jobTitle: 'Buyer'},
+      );
+      ContactAnswer value(ContactField f) => ContactAnswer(
+        ContactAnswerKind.useValue,
+        googleName: 'people/c1',
+        graphId: 'H1',
+        value: SyncedContact({f: 'Lost'}).toJson(),
+      );
+      List<ContactAnswerOutcome> outcomes(ContactAnswer second) => run(
+        google: [g('people/c1', base)],
+        graph: [h('H1', base)],
+        links: [link(1, 'people/c1', 'H1', base: base)],
+        answers: [value(ContactField.company), second],
+      ).answers;
+      const applied = ContactAnswerOutcome.applied;
+      expect(outcomes(value(ContactField.jobTitle)), [
+        applied,
+        ContactAnswerOutcome.waiting,
+      ]);
+      expect(outcomes(value(ContactField.company)), [
+        applied,
+        ContactAnswerOutcome.dropped,
+      ]);
+      expect(
+        outcomes(
+          const ContactAnswer(
+            ContactAnswerKind.useGoogle,
+            googleName: 'people/c1',
+            graphId: 'H1',
+            fields: {ContactField.company},
+          ),
+        ),
+        [applied, ContactAnswerOutcome.dropped],
+      );
+    });
+
     test('Use Hadco\'s never drops what Outlook cannot hold', () {
       final google = person(
         given: 'Ann',
@@ -6585,6 +6626,48 @@ void main() {
         ],
       );
       expect(byLink(other, 1)!.delete!.contactId, 'people/c1');
+    });
+
+    test('a pair moved to a copy: when the contact left was edited is not '
+        'known, the sync having written it, and the copy\'s is', () {
+      final edited = DateTime.utc(2026, 9, 1);
+      for (final (state, reason) in [
+        (ContactLinkState.paired, null),
+        (ContactLinkState.held, ContactHeldReason.changeBrake),
+      ]) {
+        final plan = run(
+          google: [
+            g('people/c1', annCopy(more: {ContactField.company: 'A'}),
+                at: edited),
+          ],
+          graph: [
+            h('H2', annCopy(more: {ContactField.company: 'B'}), at: edited),
+          ],
+          graphGone: {'H1'},
+          links: [
+            link(
+              1,
+              'people/c1',
+              'H1',
+              base: annCopy(),
+              state: state,
+              reason: reason,
+            ),
+            link(
+              2,
+              null,
+              'H2',
+              base: annCopy(more: {ContactField.company: 'B'}),
+              state: ContactLinkState.held,
+              reason: ContactHeldReason.duplicate,
+            ),
+          ],
+        );
+        final item = plan.reviews.single;
+        expect(item.fields, [ContactField.company], reason: '$reason');
+        expect(item.googleEditedAt, isNull, reason: '$reason');
+        expect(item.graphEditedAt, edited, reason: '$reason');
+      }
     });
 
     test('the synced copy deleted in Gmail, or moved out of Contacts', () {

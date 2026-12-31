@@ -2575,23 +2575,66 @@ class _Run {
       final g = item['googleName'];
       final h = item['graphId'];
       if (id is! int || kind is! String || data is! Map) continue;
-      final put = await store.putReviewBack(
-        ContactReview(
-          reviewId: id,
-          pairId: pairId,
-          kind: kind,
-          googleName: g is String ? g : null,
-          graphId: h is String ? h : null,
-          data: jsonEncode(data),
-          createdAt: _time(item['createdAt']),
-        ),
+      final was = ContactReview(
+        reviewId: id,
+        pairId: pairId,
+        kind: kind,
+        googleName: g is String ? g : null,
+        graphId: h is String ? h : null,
+        data: jsonEncode(data),
+        createdAt: _time(item['createdAt']),
       );
+      final put = await store.putReviewBack(was);
       if (put) back++;
+      if (!put && a['kind'] == ContactAnswerKind.merge.name) {
+        await _addDetails(was);
+      }
     }
     if (back > 0) {
       debugPrint('[myemail] contacts: $back answered items listed again, '
           'their writes refused');
     }
+  }
+
+  /// [was], a Merge's item that cannot be put back because this run listed
+  /// one of its own for the pair (the details the Merge could not join, or
+  /// what still differed): its details are added to that one, which would
+  /// else be all that is said of the pair.
+  Future<void> _addDetails(ContactReview was) async {
+    final now = (await store.reviews(pairId)).firstWhereOrNull(
+      (r) =>
+          r.kind == was.kind &&
+          r.googleName == was.googleName &&
+          r.graphId == was.graphId,
+    );
+    if (now == null) return;
+    final before = _Look.dataOf(was);
+    final data = _Look.dataOf(now);
+    // The later item's where both have it: when each was last edited too.
+    Map<String, Object?> values(String key) => {
+      for (final d in [before, data])
+        if (d[key] case final Map<String, Object?> v) ...v,
+    };
+    final fields = {..._Look.fieldsOf(before), ..._Look.fieldsOf(data)};
+    await store.saveReview(
+      ContactReview(
+        pairId: pairId,
+        kind: now.kind,
+        googleName: now.googleName,
+        graphId: now.graphId,
+        data: jsonEncode({
+          ...before,
+          ...data,
+          'fields': [
+            for (final f in ContactField.values)
+              if (fields.contains(f)) f.name,
+          ],
+          'google': values('google'),
+          'graph': values('graph'),
+          'edited': values('edited'),
+        }),
+      ),
+    );
   }
 
   /// The refusals' items (Could not copy …, with Retry) as the run read
@@ -3195,7 +3238,12 @@ class _Run {
         for (final a in answers)
           if (!wrote || a['kind'] == ContactAnswerKind.merge.name) a,
       ]);
-      await _noteNow(p, gAnswer: gAnswer, hAnswer: hAnswer);
+      await _noteNow(
+        p,
+        gAnswer: gAnswer,
+        hAnswer: hAnswer,
+        merged: answers.any((a) => a['kind'] == ContactAnswerKind.merge.name),
+      );
       await _saveReview(
         ContactReviewItem(
           kind: ContactReviewKind.refused,
@@ -3215,11 +3263,14 @@ class _Run {
   /// differing details, for Merge to start from. Its row's bases do not say:
   /// a detail one side took and the other refused keeps its old ones, so
   /// that it is tried again, and a merge made from those would never be of
-  /// the contacts as they are.
+  /// the contacts as they are. [merged], a Merge's writes, what they left
+  /// differing is asked about too: the notes given a line of another
+  /// detail's, which one side took and the other never will.
   Future<void> _noteNow(
     ContactLinkPlan p, {
     Map<String, Object?>? gAnswer,
     Map<String, Object?>? hAnswer,
+    required bool merged,
   }) async {
     var g = p.googleNow;
     var h = p.graphNow;
@@ -3236,6 +3287,19 @@ class _Run {
           r.graphId != p.graphId) {
         continue;
       }
+      final data = _Look.dataOf(r);
+      final asked = _Look.fieldsOf(data);
+      final written = {...?p.googleWrite?.fields, ...?p.graphWrite?.fields};
+      final more = [
+        if (merged)
+          for (final f in written)
+            if (!asked.contains(f) &&
+                !f.isList &&
+                g[f] != null &&
+                h[f] != null &&
+                !norm.same(f, g[f], h[f]))
+              f,
+      ];
       await store.saveReview(
         ContactReview(
           pairId: pairId,
@@ -3243,7 +3307,18 @@ class _Run {
           googleName: r.googleName,
           graphId: r.graphId,
           data: jsonEncode({
-            ..._Look.dataOf(r),
+            ...data,
+            if (more.isNotEmpty) ...{
+              'fields': [for (final f in [...asked, ...more]) f.name],
+              'google': {
+                if (data['google'] case final Map<String, Object?> v) ...v,
+                ...SyncedContact({for (final f in more) f: g[f]}).toJson(),
+              },
+              'graph': {
+                if (data['graph'] case final Map<String, Object?> v) ...v,
+                ...SyncedContact({for (final f in more) f: h[f]}).toJson(),
+              },
+            },
             'now': {'google': g.toJson(), 'graph': h.toJson()},
           }),
         ),
@@ -3529,8 +3604,6 @@ class _Run {
     final pairPlan = planPairedContact(
       googleNow: googleOne.details,
       graphNow: graphOne.details,
-      googleUpdatedAt: googleOne.updatedAt,
-      graphUpdatedAt: graphOne.updatedAt,
       normaliser: norm,
       newPair: true,
     );
@@ -3594,10 +3667,9 @@ class _Run {
         newPair: true,
         fromAnswer: true,
         title: r.title,
+        // With no edit times: the sync has just made one of the two.
         settings: ContactPairSettings(
           normaliser: norm,
-          googleUpdatedAt: googleOne.updatedAt,
-          graphUpdatedAt: graphOne.updatedAt,
           newPair: true,
         ),
       ),
