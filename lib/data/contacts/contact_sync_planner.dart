@@ -3132,14 +3132,29 @@ class _Planner {
           return applied;
         }
         final spare = answer.spare;
+        // Not what Ron was shown any more: the answer goes, and the item is
+        // made anew with the same match. Never by the new-contact rules,
+        // which could copy to Gmail a contact he said is there already.
+        ContactAnswerOutcome askAgain(ContactReviewReason reason) {
+          final row = rh;
+          if (row == null ||
+              (row.state == ContactLinkState.held &&
+                  row.reason == ContactHeldReason.waiting)) {
+            _review(ContactSide.graph, h, row, [g], reason);
+            row?.done = true;
+          }
+          return dropped;
+        }
+
         if (inPair(rg)) {
           // A Hadco contact more for a Gmail one already paired: a spare
           // copy of that pair's, which this run merges into it and
           // deletes. Only where Ron was shown it as that: paired since he
           // answered, or with another, he is asked again.
           final synced = rg!.graphId!;
-          if (spare == null || spare.synced != synced || rh?.done == true) {
-            return dropped;
+          if (rh?.done == true) return dropped;
+          if (spare == null || spare.synced != synced) {
+            return askAgain(ContactReviewReason.matchPaired);
           }
           if (rg.state != ContactLinkState.paired ||
               _isGone(ContactSide.graph, synced) ||
@@ -3147,7 +3162,9 @@ class _Planner {
             return waiting;
           }
           // So he is where one has another name since he was shown them.
-          if (!_stillNamed(h, spare, g)) return dropped;
+          if (!_stillNamed(h, spare, g)) {
+            return askAgain(ContactReviewReason.namesDisagree);
+          }
           _hold(
             ContactSide.graph,
             h,
@@ -3159,9 +3176,12 @@ class _Planner {
           _answered([(ContactSide.graph, h)]);
           return applied;
         }
-        // The pair it was a spare of has ended: not what he was shown.
-        if (spare != null) return dropped;
-        if (rg?.done == true || rh?.done == true) return dropped;
+        if (rh?.done == true) return dropped;
+        // Paired by another answer this run, or the pair it was a spare of
+        // has ended.
+        if (rg?.done == true || spare != null) {
+          return askAgain(ContactReviewReason.sameName);
+        }
         final keep = rg ?? rh;
         final other = rg != null && rh != null && rg != rh ? rh : null;
         _pairNew(
@@ -4252,7 +4272,7 @@ class _Planner {
   /// The spare copies Ron named at an earlier run, not merged yet: held as
   /// they are while the contact each is a copy of has its pair, synced or
   /// held. Once it has none, a spare is a copy as any other, by the usual
-  /// rules; one no longer called what it was is a new contact again.
+  /// rules; one no longer called what it was is asked about again.
   void _placeSpares() {
     for (final MapEntry(key: id, value: spare) in input.spares.entries) {
       final row = graphRow[id];
@@ -4269,22 +4289,10 @@ class _Planner {
         continue;
       }
       if (!_stillNamed(id, spare, to.googleName!)) {
-        // As an answer dropped ([_placeAgain]): now where it was read, else
-        // as a candidate, which the next run reads.
-        if (_wasRead(ContactSide.graph, id)) {
-          row
-            ..reason = ContactHeldReason.waiting
-            ..reopened = true;
-          _setStatus(ContactSide.graph, id, _Status.fresh);
-        } else {
-          _hold(
-            ContactSide.graph,
-            id,
-            ContactHeldReason.candidate,
-            linkId: row.id,
-          );
-          row.done = true;
-        }
+        _review(ContactSide.graph, id, row, [
+          to.googleName!,
+        ], ContactReviewReason.namesDisagree);
+        row.done = true;
         continue;
       }
       if (row.reopened) {

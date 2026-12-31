@@ -861,6 +861,7 @@ class ContactSyncLook {
     this.choices = const [],
     this.merge,
     this.matches = const {},
+    this.contactId,
     this.answer,
     this.createdAt,
   });
@@ -902,6 +903,9 @@ class ContactSyncLook {
   /// For a new contact: how it compares with each of [candidates] that
   /// Same person can be said of now, by id.
   final Map<String, ContactSyncMatch> matches;
+
+  /// For a new contact: its own id, as [candidates] name another's.
+  final String? contactId;
 
   /// The answer queued, waiting for a run.
   final ContactSyncChoice? answer;

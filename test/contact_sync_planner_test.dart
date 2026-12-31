@@ -4649,6 +4649,45 @@ void main() {
         expect(plan.spares, isEmpty);
       });
 
+      test('a spare or its match renamed since is asked about again with the '
+          'same match, never copied to Gmail', () {
+        final annabel = person(
+          given: 'Annabel',
+          family: 'Cole',
+          emails: ['ann@x.example'],
+        );
+        for (final answered in [true, false]) {
+          final plan = run(
+            google: [g('people/c1', annabel)],
+            graph: [h('H1', ann), h('H2', other)],
+            links: [
+              link(1, 'people/c1', 'H1', base: ann),
+              if (answered)
+                waiting(2, graph: 'H2')
+              else
+                link(
+                  2,
+                  null,
+                  'H2',
+                  base: other,
+                  state: ContactLinkState.held,
+                  reason: ContactHeldReason.duplicate,
+                ),
+            ],
+            answers: [
+              if (answered) same('people/c1', 'H2', spare: ofAnn),
+            ],
+            spares: {if (!answered) 'H2': ofAnn},
+          );
+          expect(plan.spares, isEmpty);
+          expect(plan.links.where((l) => l.create != null), isEmpty);
+          final item = plan.reviews.single;
+          expect(item.graphId, 'H2');
+          expect(item.candidates, ['people/c1']);
+          expect(byLink(plan, 2)!.reason, ContactHeldReason.waiting);
+        }
+      });
+
       test('a Gmail contact is held as a copy: nothing in Gmail is merged',
           () {
         final plan = run(

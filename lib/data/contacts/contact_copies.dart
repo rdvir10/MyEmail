@@ -260,9 +260,10 @@ CopiesMerge mergeCopies(
   return merger.result(chosen, keepsPhoto: keepsPhoto);
 }
 
-/// [c], a copy because Ron said so, with a name the synced copy [kept] does
-/// not hold kept as its nickname, or where it has one, as a line in its
-/// notes: the name parts are not compared, and it would go with the copy.
+/// [c], a copy because Ron said so, with each name of its the synced copy
+/// [kept] does not hold kept as its nickname, or where it has one, as a
+/// line in its notes: the name parts are not compared, nor what it is shown
+/// under, and either would go with the copy.
 OutlookCopy _named(OutlookCopy c, OutlookCopy kept) {
   List<String> words(Object? s) => [
     for (final w in (s is String ? s : '').toLowerCase().split(
@@ -293,52 +294,50 @@ OutlookCopy _named(OutlookCopy c, OutlookCopy kept) {
     return all.isEmpty || mine.any((m) => m.contains(' ${all.join(' ')} '));
   }
 
-  // The name by its parts, or the one it is shown under where that says
-  // more ("Ann Cole Harborside"): never the same words in another order.
-  final parts = nameOf(c);
-  final shown = c.json['displayName'];
-  final known = {
-    for (final m in mine) ...words(m),
-    ...words(parts),
-    ...words(c.json['companyName']),
-    ...words(c.json['nickName']),
-    ...words(c.json['title']),
-    ...words(c.json['generation']),
-  };
-  final more =
-      shown is String &&
-      words(shown).any((w) => !known.contains(w)) &&
-      !said(shown);
-  final name = more ? shown.trim() : parts;
-  final theirs = words(name);
-  if (said(name)) return c;
   // A name that is only the contact's own email address says nothing more.
   final emails = c.json['emailAddresses'];
-  if (emails is List &&
+  bool address(String name) =>
+      emails is List &&
       emails.any(
         (e) =>
             e is Map &&
-            const ListEquality<String>().equals(words(e['address']), theirs),
-      )) {
-    return c;
+            const ListEquality<String>().equals(
+              words(e['address']),
+              words(name),
+            ),
+      );
+
+  // Its name by its parts, and the one it is shown under where that says
+  // more ("Ann Cole Harborside"): never the same words in another order.
+  final parts = nameOf(c);
+  final names = [if (!said(parts) && !address(parts)) parts];
+  final known = {
+    for (final m in mine) ...words(m),
+    ...words(parts),
+    for (final p in ['companyName', 'nickName', 'title', 'generation'])
+      ...words(c.json[p]),
+  };
+  if (c.json['displayName'] case final String shown
+      when words(shown).any((w) => !known.contains(w)) && !address(shown)) {
+    names.add(shown.trim());
   }
+  if (names.isEmpty) return c;
+
   final nick = c.json['nickName'];
-  if (nick is! String || nick.trim().isEmpty) {
-    return OutlookCopy(
-      id: c.id,
-      json: {...c.json, 'nickName': name},
-      photo: c.photo,
-    );
-  }
+  final asNick = nick is! String || nick.trim().isEmpty
+      ? names.removeAt(0)
+      : null;
   final notes = c.json['personalNotes'];
   return OutlookCopy(
     id: c.id,
     json: {
       ...c.json,
-      'personalNotes': [
-        if (notes is String && notes.trim().isNotEmpty) notes,
-        'Other name: $name',
-      ].join('\n'),
+      'nickName': ?asNick,
+      if (names.isNotEmpty)
+        'personalNotes': [
+          if (notes is String && notes.trim().isNotEmpty) notes,
+          for (final name in names) 'Other name: $name',
+        ].join('\n'),
     },
     photo: c.photo,
   );

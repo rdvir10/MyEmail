@@ -3034,15 +3034,20 @@ class _MatchesScreenState extends ConsumerState<_MatchesScreen>
   /// Who each contact ticked is, by item.
   late final Map<int, String> _chosen = _plain();
 
-  /// The plain ones: one to a contact not paired yet, as only one can be
-  /// paired with it. Another is asked about again once that one is.
+  /// The plain ones: one to a contact not paired yet, whichever of the two
+  /// its item is about, as only one can be paired with it. Another is asked
+  /// about again once that one is.
   Map<int, String> _plain() {
     final chosen = <int, String>{};
     final pairing = <String>{};
     for (final l in widget.looks) {
       final id = _likelyOf(l);
       if (id == null) continue;
-      if (!l.matches[id]!.spare && !pairing.add(id)) continue;
+      if (!l.matches[id]!.spare) {
+        final both = {id, ?l.contactId};
+        if (both.any(pairing.contains)) continue;
+        pairing.addAll(both);
+      }
       chosen[l.id] = id;
     }
     return chosen;

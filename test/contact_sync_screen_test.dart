@@ -3428,6 +3428,28 @@ void main() {
         );
       });
 
+      testWidgets('two for one contact not paired yet: only one is ticked',
+          (tester) async {
+        ContactSyncLook of(int id, String contact, String candidate) {
+          final l = look(id, 'Ann Cole', spare: false);
+          return ContactSyncLook(
+            id: id,
+            kind: l.kind,
+            title: l.title,
+            side: l.side,
+            choices: l.choices,
+            contactId: contact,
+            candidates: [ContactSyncCandidate(id: candidate, title: 'Ann')],
+            matches: {candidate: l.matches.values.single},
+          );
+        }
+
+        await open(tester, [of(1, 'people/c1', 'H1'), of(2, 'H2', 'people/c1')]);
+        await tap(tester, 'contact-sync-matches:open');
+        expect(ticked(tester, 'contact-sync-match:1:H1'), isTrue);
+        expect(ticked(tester, 'contact-sync-match:2:people/c1'), isFalse);
+      });
+
       testWidgets('Same person on the item itself goes for the two as shown',
           (tester) async {
         final item = look(1, 'Ann Cole');
